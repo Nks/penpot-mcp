@@ -34,7 +34,30 @@ Penpot's RPC API. No browser and no Penpot plugin session are needed.
    tokens. On a self-hosted instance this section is hidden unless the
    backend and frontend start with `enable-access-tokens` in `PENPOT_FLAGS`.
 2. **Write a token file** for your project. See [Token file](#token-file).
-3. **Register the server** in your MCP client:
+3. **Register the server** in your coding agent. One command does it for
+   Claude Code, Cursor, VS Code, Codex and
+   [others](https://www.npmjs.com/package/add-mcp):
+
+   ```sh
+   npx add-mcp @nakukryskin/penpot-headless-mcp --name penpot-headless \
+     --env 'PENPOT_BASE_URL=${PENPOT_BASE_URL}' \
+     --env 'PENPOT_ACCESS_TOKEN=${PENPOT_ACCESS_TOKEN}' \
+     --env 'PENPOT_TOKENS_PATH=${PENPOT_TOKENS_PATH}'
+   ```
+
+   [add-mcp](https://www.npmjs.com/package/add-mcp) asks which agents to set
+   up, and asks for each value. Keep the single quotes, so that your shell
+   leaves the `${...}` names alone.
+
+   - **All your projects.** Add `-g`. Without it, the server is set up for
+     the current project only.
+   - **Keep the token out of git.** Without `-g`, the configuration is
+     written into the current project, with your access token in it. Add
+     `--gitignore` to keep those files out of git.
+   - **No questions.** Add `-a claude-code` (or another agent's name) and
+     `-y`, and give the real values in place of the `${...}` names.
+
+   Or write the configuration by hand:
 
    ```json
    {
@@ -566,7 +589,8 @@ and reports clearly when it has expired. To get the value:
 <details>
 <summary>Example configuration for each option</summary>
 
-Add these to the `env` block from [Quick start](#quick-start).
+Add these to the `env` block from [Quick start](#quick-start). With
+`add-mcp`, pass each one as another `--env 'NAME=value'`.
 
 Option A:
 
@@ -800,6 +824,32 @@ of the code in your project instead: copy this directory, run
 `npm install`, write a token file, and register the server with
 `PENPOT_TOKENS_PATH` pointing at that file. The package depends only on
 `@modelcontextprotocol/sdk`, `zod` and `opentype.js`.
+
+### Releasing
+
+Pushing a version tag publishes that version to npm. The workflow
+`.github/workflows/publish.yml` checks that the tag equals the version in
+`package.json`, runs the type check and the unit tests, and publishes.
+
+```sh
+npm version patch        # or minor, or major: sets the version, commits, tags
+git push --follow-tags   # the tag starts the workflow
+```
+
+The workflow holds no npm token. npm trusts it directly (trusted
+publishing). That is set up once, on npmjs.com, in the package's settings
+under "Trusted Publisher":
+
+| Field | Value |
+|---|---|
+| Publisher | GitHub Actions |
+| Organization or user | `Nks` |
+| Repository | `penpot-mcp` |
+| Workflow filename | `publish.yml` |
+| Allowed actions | allow `npm publish` |
+
+A package must be on npm before it has settings, so its first version is
+published by hand: `npm login`, then `npm publish`.
 
 ### Implementation notes
 

@@ -1,12 +1,16 @@
 name: Publish to npm
 
+# Pushing a version tag, for example v0.4.1, publishes that version to npm.
+# npm trusts this workflow directly (trusted publishing, OIDC), so no npm token
+# is stored in this repository. Setup and release steps: README, "Releasing".
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*.*.*'
 
 permissions:
   contents: read
-  id-token: write
+  id-token: write # lets npm verify that this workflow is the publisher
 
 jobs:
   publish:
@@ -16,13 +20,30 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24' # trusted publishing needs npm 11.5.1 or later
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false # a release build takes nothing from a cache
 
-      - run: npm install -g npm@latest
+      - name: Tag must match the version in package.json
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
 
       - run: npm ci
 
       - run: npm run typecheck
+      - run: npm test
 
-      - run: npm publish --access public
+      # `npm publish` builds first (prepublishOnly). A version that is already
+      # on npm is left alone, so a tag for a release made by hand does not fail.
+      - name: Publish, unless this version is already on npm
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          if npm view "$name@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
+            echo "::notice::$name ${GITHUB_REF_NAME#v} is already on npm. Nothing to publish."
+          else
+            npm publish
+          fi

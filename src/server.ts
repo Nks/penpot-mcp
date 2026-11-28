@@ -11,14 +11,18 @@
  * consuming project. See README.md for setup instructions.
  */
 
+import { createRequire } from 'node:module'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { loadConfig } from './config.js'
 import { PenpotRpcClient, PenpotRpcError } from './rpc-client.js'
 import { PenpotExporterClient } from './exporter-client.js'
 import { initCheckpointStore } from './checkpoints.js'
+import { withFileLock } from './file-lock.js'
 import { projectFileTools, type ToolDefinition } from './tools/project-files.js'
 import { contentTools } from './tools/content.js'
+import { colorTools } from './tools/colors.js'
+import { prototypeTools } from './tools/prototype.js'
 import { commentTools } from './tools/comments.js'
 import { snapshotTools } from './tools/snapshots.js'
 import { registerExportTool } from './tools/export.js'
@@ -31,7 +35,10 @@ function registerTools(server: McpServer, client: PenpotRpcClient, tools: ToolDe
       async (input: unknown) => {
         try {
           const parsedInput = tool.inputSchema.parse(input ?? {})
-          const result = await tool.handler(client, parsedInput)
+          const run = () => tool.handler(client, parsedInput)
+          // Calls for the same file run one after another (see file-lock.ts).
+          const fileId = (parsedInput as { fileId?: unknown } | null)?.fileId
+          const result = await (typeof fileId === 'string' ? withFileLock(fileId, run) : run())
           return {
             content: [{ type: 'text', text: JSON.stringify(result) }],
           }
@@ -67,11 +74,14 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: 'penpot-headless',
-    version: '0.2.0',
+    // Read from package.json, one level up from both src/ and dist/, so it cannot fall behind.
+    version: (createRequire(import.meta.url)('../package.json') as { version: string }).version,
   })
 
   registerTools(server, client, projectFileTools)
   registerTools(server, client, contentTools(config.PENPOT_TOKENS_PATH))
+  registerTools(server, client, colorTools(config.PENPOT_TOKENS_PATH))
+  registerTools(server, client, prototypeTools(config.PENPOT_BASE_URL))
   registerTools(server, client, commentTools)
   registerTools(server, client, snapshotTools)
 

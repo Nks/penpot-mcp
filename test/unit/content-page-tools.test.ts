@@ -152,7 +152,7 @@ describe('penpot_list_pages', () => {
 // ── penpot_rename_page ───────────────────────────────────────────────────────
 
 describe('penpot_rename_page', () => {
-  it('calls updateFile with a rename-page change', async () => {
+  it('calls updateFile with a mod-page change', async () => {
     const client = makeClient()
     const tool = getTool('penpot_rename_page')
 
@@ -170,7 +170,7 @@ describe('penpot_rename_page', () => {
       string, number, number, Array<{ type: string; id?: string; name?: string }>,
     ]
     expect(changes).toHaveLength(1)
-    expect(changes[0]!.type).toBe('rename-page')
+    expect(changes[0]!.type).toBe('mod-page')
     expect(changes[0]!.id).toBe(PAGE_ID)
     expect(changes[0]!.name).toBe('Flows')
   })
@@ -669,6 +669,7 @@ describe('penpot_restore_checkpoint whole-file mode', () => {
           },
         }),
       updateFile: vi.fn().mockResolvedValue({ revn: 2 }),
+      updateFileTransit: vi.fn().mockResolvedValue({ revn: 2 }),
     } as unknown as PenpotRpcClient
   }
 
@@ -709,17 +710,20 @@ describe('penpot_restore_checkpoint whole-file mode', () => {
     expect(result.deletedShapeCount).toBe(1)
     expect(result.revn).toBe(2)
     expect(client.updateFile).toHaveBeenCalledTimes(1)
+    // The root frames are never re-added (a re-added root ends up listing itself as a child);
+    // their child order is restored with one reorder-children per page, in a single transit call.
+    const changes = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]![3] as Array<{ type: string; id: string }>
+    expect(changes).toEqual([{ type: 'del-obj', id: 'extra-shape', 'page-id': PAGE2_ID }])
+    expect(client.updateFileTransit).toHaveBeenCalledTimes(1)
+    expect((client.updateFileTransit as ReturnType<typeof vi.fn>).mock.calls[0]![3]).toHaveLength(2)
   })
 
-  it('sends changes for both pages in a single updateFile call', async () => {
+  it('sends nothing when the pages hold only their root frames', async () => {
     const client = makeMultiPageClient()
-    const cpTool = getTool('penpot_checkpoint')
-    const cp = (await callTool(cpTool, client, { fileId: FILE_ID })) as { checkpointId: string }
+    const cp = (await callTool(getTool('penpot_checkpoint'), client, { fileId: FILE_ID })) as { checkpointId: string }
+    await callTool(getTool('penpot_restore_checkpoint'), client, { checkpointId: cp.checkpointId })
 
-    const restoreTool = getTool('penpot_restore_checkpoint')
-    await callTool(restoreTool, client, { checkpointId: cp.checkpointId })
-
-    // Both pages → changes sent in one updateFile call (not two)
-    expect(client.updateFile).toHaveBeenCalledTimes(1)
+    expect(client.updateFile).not.toHaveBeenCalled()
+    expect(client.updateFileTransit).not.toHaveBeenCalled()
   })
 })

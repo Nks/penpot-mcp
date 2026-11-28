@@ -25,6 +25,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { kw, uuid, type TransitValue } from './transit.js'
 
 /** Solid color fill — a hex color plus overall opacity. */
 export type SolidFill = { 'fill-color': string; 'fill-opacity': number }
@@ -120,6 +121,21 @@ export type TextRange = {
   textDecoration?: string
   textTransform?: string
   fills?: Fill[]
+} & TextStyleLink
+
+/**
+ * Link from a paragraph or text run to a text style (typography asset) and to a Penpot font.
+ * `typographyRefId`/`typographyRefFile` are the style's id and the id of the file (library) that
+ * owns it; `fontId`/`fontVariantId` are Penpot's own font ids (e.g. `gfont-inter` / `600`).
+ * Penpot does not fill a node in from its style: a linked node still needs the style's own
+ * `fontFamily`/`fontSize`/etc. Key names from Penpot's `types/text.cljc` `text-typography-attrs`
+ * and `text-font-attrs`.
+ */
+export type TextStyleLink = {
+  typographyRefId?: string
+  typographyRefFile?: string
+  fontId?: string
+  fontVariantId?: string
 }
 
 /**
@@ -141,7 +157,7 @@ export type TextParagraph = {
   textTransform?: string
   fills?: Fill[]
   ranges: TextRange[]
-}
+} & TextStyleLink
 
 /**
  * A single segment of a `path` shape's geometry, in Penpot's wire format.
@@ -177,26 +193,26 @@ function rotatePoint(point: Point, center: Point, degrees: number): Point {
   }
 }
 
-/** Builds the 2D affine rotation matrix (by `degrees`, about `center`) in Penpot's `a,b,c,d,e,f` form. */
-function rotationMatrix(center: Point, degrees: number): Matrix {
+/**
+ * A shape's `transform`: its rotation alone, with no translation part. Penpot applies it about
+ * the shape's centre itself, so a matrix that also carries the pivot's offset — or a clone's
+ * (dx, dy) — draws the shape that much away from where its selrect says it is (seen in exports:
+ * a rotated rect displaced by exactly its matrix's e/f, an offset clone rendered off its board).
+ */
+function rotationMatrix(degrees: number): Matrix {
   const rad = (degrees * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
-  return {
-    a: cos,
-    b: sin,
-    c: -sin,
-    d: cos,
-    e: center.x - center.x * cos + center.y * sin,
-    f: center.y - center.x * sin - center.y * cos,
-  }
+  return { a: cos, b: sin, c: -sin, d: cos, e: 0, f: 0 }
 }
 
 /**
- * `points` are the shape's corners rotated about its center; `selrect` is the
- * axis-aligned box enclosing those rotated points (matching Penpot's
- * `setup-rect`). `width`/`height` on the shape itself always stay the
- * pre-rotation dimensions — only `selrect`'s span reflects the rotated bbox.
+ * A shape's `selrect` and `points`. The selrect is the shape's own box before rotation — the same
+ * x/y/width/height the shape carries — and only `points`, its corners, are rotated. Penpot
+ * re-derives a shape's x/y/width/height from its selrect whenever it transforms the shape (its
+ * exporter does, to bring the exported object to the origin), so a selrect holding the rotated
+ * bounding box instead makes a rotated shape change size the first time that happens: seen in
+ * exports as a 120×60 rect drawn 134×112.
  */
 function selrectAndPoints(rect: Rect, rotation: number) {
   const { x, y, width, height } = rect
@@ -206,35 +222,18 @@ function selrectAndPoints(rect: Rect, rotation: number) {
     { x: x + width, y: y + height },
     { x, y: y + height },
   ]
-  if (rotation === 0) {
-    return {
-      selrect: { x, y, width, height, x1: x, y1: y, x2: x + width, y2: y + height },
-      points: corners,
-    }
-  }
   const center = { x: x + width / 2, y: y + height / 2 }
-  const points = corners.map((p) => rotatePoint(p, center, rotation))
-  const xs = points.map((p) => p.x)
-  const ys = points.map((p) => p.y)
-  const x1 = Math.min(...xs)
-  const y1 = Math.min(...ys)
-  const x2 = Math.max(...xs)
-  const y2 = Math.max(...ys)
   return {
-    selrect: { x: x1, y: y1, width: x2 - x1, height: y2 - y1, x1, y1, x2, y2 },
-    points,
+    selrect: { x, y, width, height, x1: x, y1: y, x2: x + width, y2: y + height },
+    points: rotation === 0 ? corners : corners.map((p) => rotatePoint(p, center, rotation)),
   }
 }
 
-function transforms(rect: Rect, rotation: number) {
+function transforms(_rect: Rect, rotation: number) {
   if (rotation === 0) {
     return { transform: IDENTITY_MATRIX, 'transform-inverse': IDENTITY_MATRIX }
   }
-  const center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
-  return {
-    transform: rotationMatrix(center, rotation),
-    'transform-inverse': rotationMatrix(center, -rotation),
-  }
+  return { transform: rotationMatrix(rotation), 'transform-inverse': rotationMatrix(-rotation) }
 }
 
 type BaseParams = {
@@ -352,7 +351,7 @@ export type LayoutItem = {
   columnSpan?: number
 }
 
-function layoutItemAttrs(item: LayoutItem | undefined): Record<string, unknown> {
+export function layoutItemAttrs(item: LayoutItem | undefined): Record<string, unknown> {
   if (!item) return {}
   const attrs: Record<string, unknown> = {}
   if (item.absolute !== undefined) attrs['layout-item-absolute'] = item.absolute
@@ -505,33 +504,64 @@ export function frame(
   }
 }
 
-/** Builds a single paragraph node (for the content tree) from a `TextParagraph` descriptor. */
+/** The kebab-case wire attributes shared by paragraph and text-run nodes; unset fields are omitted. */
+function textStyleAttrs(style: Omit<TextRange, 'text'>): Record<string, unknown> {
+  return {
+    ...(style.typographyRefId !== undefined && { 'typography-ref-id': style.typographyRefId }),
+    ...(style.typographyRefFile !== undefined && { 'typography-ref-file': style.typographyRefFile }),
+    ...(style.fontId !== undefined && { 'font-id': style.fontId }),
+    ...(style.fontVariantId !== undefined && { 'font-variant-id': style.fontVariantId }),
+    ...(style.fontFamily !== undefined && { 'font-family': style.fontFamily }),
+    ...(style.fontSize !== undefined && { 'font-size': style.fontSize }),
+    ...(style.fontWeight !== undefined && { 'font-weight': style.fontWeight }),
+    ...(style.fontStyle !== undefined && { 'font-style': style.fontStyle }),
+    ...(style.lineHeight !== undefined && { 'line-height': style.lineHeight }),
+    ...(style.letterSpacing !== undefined && { 'letter-spacing': style.letterSpacing }),
+    ...(style.textDecoration !== undefined && { 'text-decoration': style.textDecoration }),
+    ...(style.textTransform !== undefined && { 'text-transform': style.textTransform }),
+    ...(style.fills !== undefined && { fills: style.fills }),
+  }
+}
+
+const BLACK: Fill[] = [{ 'fill-color': '#000000', 'fill-opacity': 1 }]
+
+/**
+ * Builds a single paragraph node (for the content tree) from a `TextParagraph` descriptor. Each
+ * run is written with the paragraph's style under its own, and a font and fill are always there
+ * (Inter 14 regular, black, unless given): Penpot draws a run from the run's own attributes, and
+ * a run without a font is not drawn at all (seen in exports as text that simply was not there).
+ */
 function buildTextParagraphNode(para: TextParagraph): Record<string, unknown> {
+  const { textAlign, ranges, ...given } = para
+  const style: Omit<TextRange, 'text'> = { fontFamily: 'Inter', fontSize: '14', fontWeight: '400', fills: BLACK }
+  for (const [key, value] of Object.entries(given)) if (value !== undefined) Object.assign(style, { [key]: value })
   return {
     type: 'paragraph',
-    ...(para.textAlign !== undefined && { 'text-align': para.textAlign }),
-    ...(para.fontFamily !== undefined && { 'font-family': para.fontFamily }),
-    ...(para.fontSize !== undefined && { 'font-size': para.fontSize }),
-    ...(para.fontWeight !== undefined && { 'font-weight': para.fontWeight }),
-    ...(para.fontStyle !== undefined && { 'font-style': para.fontStyle }),
-    ...(para.lineHeight !== undefined && { 'line-height': para.lineHeight }),
-    ...(para.letterSpacing !== undefined && { 'letter-spacing': para.letterSpacing }),
-    ...(para.textDecoration !== undefined && { 'text-decoration': para.textDecoration }),
-    ...(para.textTransform !== undefined && { 'text-transform': para.textTransform }),
-    ...(para.fills !== undefined && { fills: para.fills }),
-    children: para.ranges.map((range) => ({
-      text: range.text,
-      ...(range.fontFamily !== undefined && { 'font-family': range.fontFamily }),
-      ...(range.fontSize !== undefined && { 'font-size': range.fontSize }),
-      ...(range.fontWeight !== undefined && { 'font-weight': range.fontWeight }),
-      ...(range.fontStyle !== undefined && { 'font-style': range.fontStyle }),
-      ...(range.lineHeight !== undefined && { 'line-height': range.lineHeight }),
-      ...(range.letterSpacing !== undefined && { 'letter-spacing': range.letterSpacing }),
-      ...(range.textDecoration !== undefined && { 'text-decoration': range.textDecoration }),
-      ...(range.textTransform !== undefined && { 'text-transform': range.textTransform }),
-      ...(range.fills !== undefined && { fills: range.fills }),
+    ...(textAlign !== undefined && { 'text-align': textAlign }),
+    ...textStyleAttrs(style),
+    children: ranges.map(({ text, ...own }) => ({
+      text,
+      ...textStyleAttrs({ ...style, ...Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined)) }),
     })),
   }
+}
+
+/** A node of a text shape's content tree: root → paragraph-set → paragraph → text run. */
+export type TextContentNode = Record<string, unknown> & { children?: TextContentNode[] }
+
+/**
+ * Rewrites the paragraph and text-run nodes of a text content tree as `get-file` returned it,
+ * leaving every attribute `fn` doesn't touch as it was. Editing a text shape this way, rather
+ * than rebuilding its content through `text()`, keeps what the builders don't model: text-style
+ * links, font ids, library colour refs, text direction. The camelCase keys go back as they came —
+ * Penpot kebab-cases every key of a JSON request body.
+ */
+export function mapTextNodes(
+  node: TextContentNode,
+  fn: (node: TextContentNode) => TextContentNode,
+): TextContentNode {
+  const mapped = node.type === 'paragraph' || typeof node.text === 'string' ? fn(node) : node
+  return mapped.children ? { ...mapped, children: mapped.children.map((child) => mapTextNodes(child, fn)) } : mapped
 }
 
 export function text(
@@ -549,6 +579,13 @@ export function text(
     fontSize?: string
     fontWeight?: string
     fillColor?: string
+    /** Legacy mode: horizontal alignment of the single paragraph. */
+    textAlign?: TextParagraph['textAlign']
+    /** Legacy mode: text-style link and font ids for the single paragraph and run. */
+    typographyRefId?: string
+    typographyRefFile?: string
+    fontId?: string
+    fontVariantId?: string
     /**
      * How the text box grows to fit its content. `"auto-width"` (default): box width expands
      * as text grows. `"auto-height"`: width is fixed, height expands. `"fixed"`: both dimensions
@@ -584,6 +621,11 @@ export function text(
     fontSize = '14',
     fontWeight = '400',
     fillColor = '#000000',
+    textAlign,
+    typographyRefId,
+    typographyRefFile,
+    fontId,
+    fontVariantId,
     growType = 'auto-width',
     verticalAlign = 'top',
     shadows,
@@ -614,6 +656,7 @@ export function text(
   } else {
     // Legacy single-paragraph mode: same structure as before, fully backward-compatible.
     fills = [{ 'fill-color': fillColor, 'fill-opacity': 1 }]
+    const style = textStyleAttrs({ typographyRefId, typographyRefFile, fontId, fontVariantId, fontFamily, fontSize, fontWeight, fills })
     content = {
       type: 'root',
       ...(verticalAlign !== 'top' && { 'vertical-align': verticalAlign }),
@@ -621,22 +664,7 @@ export function text(
         {
           type: 'paragraph-set',
           children: [
-            {
-              type: 'paragraph',
-              fills,
-              'font-family': fontFamily,
-              'font-size': fontSize,
-              'font-weight': fontWeight,
-              children: [
-                {
-                  text: characters,
-                  fills,
-                  'font-family': fontFamily,
-                  'font-size': fontSize,
-                  'font-weight': fontWeight,
-                },
-              ],
-            },
+            { type: 'paragraph', ...(textAlign !== undefined && { 'text-align': textAlign }), ...style, children: [{ text: characters, ...style }] },
           ],
         },
       ],
@@ -1277,6 +1305,162 @@ export function extractEditableFields(shape: ShapeNode): EditableShapeFields {
   }
 }
 
+// ── Keeping a re-sent shape honest ────────────────────────────────────────────
+
+const STROKE_TOKENS = ['strokeColor', 'strokeWidthTop', 'strokeWidthRight', 'strokeWidthBottom', 'strokeWidthLeft']
+const TYPOGRAPHY_TOKENS = ['fontFamily', 'fontSize', 'fontWeight', 'letterSpacing', 'lineHeight', 'textCase', 'textDecoration', 'typography']
+
+/**
+ * For each field a patch can set directly: the applied-token keys (as `get-file` returns them)
+ * that stop holding once it has. Penpot's editor unapplies a token the moment its attribute is
+ * edited by hand (`generate-unapply-tokens` in logic/shapes.cljc; the key sets are
+ * `shape-attr->token-attrs` in types/token.cljc). A shape sent back still bound would name a token
+ * whose value it no longer has, for Penpot to re-apply over the edit.
+ */
+export const TOKENS_OVERRIDDEN_BY: Record<string, string[]> = {
+  fillColor: ['fill'],
+  fillOpacity: ['fill'],
+  fills: ['fill'],
+  stroke: STROKE_TOKENS,
+  clearStroke: STROKE_TOKENS,
+  shadows: ['shadow'],
+  clearShadows: ['shadow'],
+  r1: ['r1'],
+  r2: ['r2'],
+  r3: ['r3'],
+  r4: ['r4'],
+  opacity: ['opacity'],
+  rotation: ['rotation'],
+  width: ['width'],
+  height: ['height'],
+  x: ['x'],
+  y: ['y'],
+  fontFamily: ['fontFamily', 'fontWeight', 'typography'],
+  fontSize: ['fontSize', 'typography'],
+  fontWeight: ['fontWeight', 'typography'],
+  paragraphs: [...TYPOGRAPHY_TOKENS, 'fill'],
+  layout: ['rowGap', 'columnGap', 'p1', 'p2', 'p3', 'p4'],
+  layoutItem: ['m1', 'm2', 'm3', 'm4', 'layoutItemMinW', 'layoutItemMaxW', 'layoutItemMinH', 'layoutItemMaxH'],
+}
+
+/** Removes the bindings to `tokenKeys` from a shape's `appliedTokens` (camelCase, as `get-file` returned it). */
+export function unapplyTokens(shape: Record<string, unknown>, tokenKeys: Iterable<string>): void {
+  const applied = shape.appliedTokens as Record<string, unknown> | undefined
+  if (!applied) return
+  const dropped = new Set(tokenKeys)
+  shape.appliedTokens = Object.fromEntries(Object.entries(applied).filter(([key]) => !dropped.has(key)))
+}
+
+/**
+ * Moves a text shape's `positionData` by (dx, dy), as Penpot's own `move` does. It is Penpot's
+ * cache of where each run of glyphs was laid out, in page coordinates, with the run's text and
+ * fills; a moved or copied text that keeps the old entries is drawn where its source was. When the
+ * text, its colour or its box changes instead, the cache is simply wrong — drop it (`delete
+ * shape.positionData`) and Penpot lays the text out again, as it does for text made here, which
+ * never has one.
+ */
+export function shiftPositionData(shape: Record<string, unknown>, dx: number, dy: number): void {
+  const data = shape.positionData as Array<{ x: number; y: number }> | undefined
+  if (Array.isArray(data)) shape.positionData = data.map((run) => ({ ...run, x: run.x + dx, y: run.y + dy }))
+}
+
+/**
+ * The box a shape visibly occupies on the page: around its corner `points`, which carry its
+ * rotation. Its `selrect` does not (see `selrectAndPoints`), so it is only the fallback.
+ */
+export function shapeBounds(shape: Record<string, unknown>): { x1: number; y1: number; x2: number; y2: number } {
+  const points = shape.points as Point[] | undefined
+  if (Array.isArray(points) && points.length > 0) {
+    const xs = points.map((p) => p.x)
+    const ys = points.map((p) => p.y)
+    return { x1: Math.min(...xs), y1: Math.min(...ys), x2: Math.max(...xs), y2: Math.max(...ys) }
+  }
+  const selrect = shape.selrect as { x1?: number; y1?: number; x2?: number; y2?: number } | undefined
+  if (selrect?.x1 !== undefined && selrect.y1 !== undefined && selrect.x2 !== undefined && selrect.y2 !== undefined) {
+    return { x1: selrect.x1, y1: selrect.y1, x2: selrect.x2, y2: selrect.y2 }
+  }
+  const x = shape.x as number
+  const y = shape.y as number
+  return { x1: x, y1: y, x2: x + (shape.width as number), y2: y + (shape.height as number) }
+}
+
+/** Which coordinate each number of an SVG path command is: x, y, or neither (an arc's radii and flags). */
+const PATH_AXES: Record<string, (index: number) => 'x' | 'y' | undefined> = {
+  M: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  L: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  C: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  S: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  Q: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  T: (i) => (i % 2 === 0 ? 'x' : 'y'),
+  H: () => 'x',
+  V: () => 'y',
+  A: (i) => (i % 7 === 5 ? 'x' : i % 7 === 6 ? 'y' : undefined),
+}
+
+/**
+ * Moves a path's geometry by (dx, dy). A path's (and a bool's) `content` is in page coordinates,
+ * not relative to the shape, so it has to move with it. `get-file` returns it as an SVG path
+ * string (`"M40.0,120.0L80.0,40.0Z"`); the array of `{ command, params }` this module builds is
+ * handled too. Relative (lowercase) commands are left alone.
+ */
+export function translatePathContent(content: unknown, dx: number, dy: number): unknown {
+  if (typeof content === 'string') {
+    // Split at the path command letters only: an `e` inside the numbers is an exponent.
+    return content.replace(/([MLHVCSQTAZ])([^MLHVCSQTAZ]*)/gi, (whole, command: string, args: string) => {
+      const axis = PATH_AXES[command]
+      if (!axis) return whole
+      let index = 0
+      return command + args.replace(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g, (number) => {
+        const which = axis(index++)
+        return which ? String(Number(number) + (which === 'x' ? dx : dy)) : number
+      })
+    })
+  }
+  if (Array.isArray(content)) {
+    return content.map((segment: { params?: Record<string, unknown> }) => {
+      if (!segment.params) return segment
+      const params = Object.fromEntries(
+        Object.entries(segment.params).map(([key, value]) =>
+          typeof value !== 'number' ? [key, value] : [key, value + (key.endsWith('x') ? dx : key.endsWith('y') ? dy : 0)],
+        ),
+      )
+      return { ...segment, params }
+    })
+  }
+  return content
+}
+
+/**
+ * A copy of a shape as `get-file` returned it, moved by (dx, dy) — everything Penpot's own `move`
+ * moves: x/y, selrect, points, a text's cached glyph layout, and a path's or bool's geometry. Its
+ * `transform` is not moved: that is the shape's rotation only (see `rotationMatrix`), and any
+ * translation an earlier version of this server left in one is cleared here.
+ */
+export function translateShape(shape: Record<string, unknown>, dx: number, dy: number): Record<string, unknown> {
+  const moved: Record<string, unknown> = { ...shape }
+  if (typeof shape.x === 'number') moved.x = shape.x + dx
+  if (typeof shape.y === 'number') moved.y = shape.y + dy
+  const selrect = shape.selrect as { x1: number; y1: number; x2: number; y2: number } | undefined
+  if (selrect) {
+    moved.selrect = {
+      ...selrect,
+      x: selrect.x1 + dx,
+      y: selrect.y1 + dy,
+      x1: selrect.x1 + dx,
+      y1: selrect.y1 + dy,
+      x2: selrect.x2 + dx,
+      y2: selrect.y2 + dy,
+    }
+  }
+  if (Array.isArray(shape.points)) moved.points = (shape.points as Point[]).map((p) => ({ x: p.x + dx, y: p.y + dy }))
+  for (const key of ['transform', 'transformInverse', 'transform-inverse']) {
+    if (moved[key]) moved[key] = { ...(moved[key] as Matrix), e: 0, f: 0 }
+  }
+  shiftPositionData(moved, dx, dy)
+  if (shape.type === 'path' || shape.type === 'bool') moved.content = translatePathContent(shape.content, dx, dy)
+  return moved
+}
+
 export type AddObjChange = {
   type: 'add-obj'
   id: string
@@ -1305,6 +1489,42 @@ export function delObj(pageId: string, shapeId: string): DelObjChange {
   return { type: 'del-obj', id: shapeId, 'page-id': pageId }
 }
 
+// ── Penpot's own structural changes ───────────────────────────────────────────
+// These go through `PenpotRpcClient.updateFileTransit`, not `updateFile`: Penpot types their
+// shape-id lists as `any`, so over JSON the ids stay plain strings, match no shape, and the
+// change is accepted and does nothing. They replace re-adding a parent with a rewritten `shapes`
+// array via `add-obj`, which cannot be done to the root frame: `add-obj` appends the shape to its
+// parent's children, and the root frame is its own parent, so it ends up listing itself.
+
+/** `mov-objects`: moves `shapeIds`, in that order, under `parentId` at `index` — out of wherever
+ * they were, with their descendants' frame ids kept right. */
+export function movObjects(pageId: string, parentId: string, shapeIds: string[], index: number): TransitValue {
+  return { type: kw('mov-objects'), 'page-id': uuid(pageId), 'parent-id': uuid(parentId), shapes: shapeIds.map(uuid), index }
+}
+
+/** `reorder-children`: sorts `parentId`'s existing children into `order` (bottom to top). */
+export function reorderChildrenChange(pageId: string, parentId: string, order: string[]): TransitValue {
+  return { type: kw('reorder-children'), 'page-id': uuid(pageId), 'parent-id': uuid(parentId), shapes: order.map(uuid) }
+}
+
+/** `del-obj`, for a change-set that is sent as transit. */
+export function delObjTransit(pageId: string, shapeId: string): TransitValue {
+  return { type: kw('del-obj'), 'page-id': uuid(pageId), id: uuid(shapeId) }
+}
+
+/** `add-obj` of a shape built by this module (kebab-case keys, no nested ids), for a change-set
+ * that is sent as transit. `index` is the position among the parent's children. */
+export function addObjTransit(pageId: string, obj: Record<string, unknown>, index?: number): TransitValue {
+  const ids = { id: uuid(obj.id as string), 'parent-id': uuid(obj['parent-id'] as string), 'frame-id': uuid(obj['frame-id'] as string) }
+  return {
+    type: kw('add-obj'),
+    'page-id': uuid(pageId),
+    ...ids,
+    ...(index !== undefined && { index }),
+    obj: { ...(obj as Record<string, TransitValue>), ...ids, type: kw(obj.type as string) },
+  }
+}
+
 /**
  * Wraps a shape object exactly as `get-file` returned it (camelCase) back into an
  * `add-obj` change, for restoring a shape verbatim to prior state — e.g. recreating a
@@ -1330,7 +1550,6 @@ export function restoreShapeAsAddObj(pageId: string, shape: ShapeNode): AddObjCh
   delete merged.frameId
   delete merged.transformInverse
   delete merged.hideFillOnExport
-  delete merged.growType
   return addObj(pageId, merged)
 }
 
@@ -1352,12 +1571,8 @@ export type ReorderAction =
  * when "Bring to front" etc. is pressed on a shape already at the front/back.
  * `before`/`after` place `shapeId` immediately before/after `targetId`.
  *
- * This only computes the new array — the caller still needs to persist it (see
- * `penpot_reorder_shapes` in tools/content.ts, which round-trips the parent shape
- * object through `add-obj` the same way `penpot_update_shapes` already does,
- * rather than trusting the unverified `reorder-children` RPC change or the
- * `mov-objects` RPC already found to be a silent no-op — see the note on
- * `variantContainerAttrs` above).
+ * This only computes the new array — the caller persists it with `reorderChildrenChange`
+ * (Penpot's own `reorder-children`, sent as transit; see the note there).
  */
 export function reorderChildren(currentOrder: string[], shapeId: string, action: ReorderAction): string[] {
   const index = currentOrder.indexOf(shapeId)
@@ -1511,10 +1726,11 @@ export function addPage(name: string, id: string = randomUUID()): AddPageChange 
   return { type: 'add-page', id, name }
 }
 
-export type RenamePageChange = { type: 'rename-page'; id: string; name: string }
+/** Penpot renames a page with `mod-page`; it has no `rename-page` change (HTTP 400, verified live). */
+export type RenamePageChange = { type: 'mod-page'; id: string; name: string }
 
 export function renamePage(id: string, name: string): RenamePageChange {
-  return { type: 'rename-page', id, name }
+  return { type: 'mod-page', id, name }
 }
 
 export type DelPageChange = { type: 'del-page'; id: string }
@@ -1627,14 +1843,71 @@ export type ShapeNode = {
   shapes?: string[]
 } & Record<string, unknown>
 
+/** What marks a shape as a variant of a component, or as the board that holds a component's variants. */
+const VARIANT_KEYS = ['variantId', 'variant-id', 'variantName', 'variant-name', 'isVariantContainer', 'is-variant-container']
+
+/**
+ * Makes `obj` — the clone of a node of a component's main — the matching node of a copy of that
+ * component, as Penpot's own `make-component-instance` does: linked through `shape-ref` to the
+ * node it was cloned from, and without what only a main carries. A component nested in the main
+ * keeps its own `component-id`/`component-file`: in the copy it is a nested copy still.
+ */
+function toCopyNode(obj: Record<string, unknown>, mainNodeId: string): void {
+  for (const key of ['shapeRef', 'mainInstance', 'main-instance', 'componentRoot', 'component-root', 'touched', ...VARIANT_KEYS]) {
+    delete obj[key]
+  }
+  obj['shape-ref'] = mainNodeId
+}
+
+/**
+ * Points a cloned grid board's cells at the clones of the shapes they hold, as Penpot's
+ * `remap-grid-cells` does. `ids` maps each source shape to its clone.
+ */
+function remapGridCells(changes: AddObjChange[], ids: Map<string, string>): void {
+  for (const { obj } of changes) {
+    const key = obj.layoutGridCells ? 'layoutGridCells' : 'layout-grid-cells'
+    const cells = obj[key] as Record<string, { shapes?: string[] }> | undefined
+    if (!cells) continue
+    obj[key] = Object.fromEntries(
+      Object.entries(cells).map(([cellId, cell]) => [cellId, { ...cell, shapes: (cell.shapes ?? []).map((id) => ids.get(id) ?? id) }]),
+    )
+  }
+}
+
+/** What a shape's new parent is to a component, by the tests Penpot's duplicate makes on it. */
+export type PlaceInComponent = {
+  /** The parent is part of a copy of a component. */
+  inCopy: boolean
+  /** The parent is, or is inside, a component's main. */
+  inMain: boolean
+  /** Either of those, or the parent is itself a copy's or a main's root: Penpot's `in-any-component?`. */
+  inComponent: boolean
+}
+
+/** Where a shape placed under `parentId` stands: see `PlaceInComponent`. `objects` is the page as `get-file` returns it. */
+export function placeInComponent(objects: Record<string, Record<string, unknown> | undefined>, parentId: string): PlaceInComponent {
+  const parent = parentId === ROOT_FRAME_ID ? undefined : objects[parentId]
+  if (!parent) return { inCopy: false, inMain: false, inComponent: false }
+  const inCopy = parent.shapeRef !== undefined
+  // Up to the nearest component root: inside a main only if that root is one.
+  let inMain = false
+  const seen = new Set<string>()
+  for (let shape: Record<string, unknown> | undefined = parent; shape && shape.id !== ROOT_FRAME_ID && !seen.has(shape.id as string); shape = objects[shape.parentId as string]) {
+    if (shape.mainInstance) inMain = true
+    if (shape.componentId !== undefined) break
+    seen.add(shape.id as string)
+  }
+  return { inCopy, inMain, inComponent: inCopy || inMain || parent.componentId !== undefined }
+}
+
 /**
  * Deep-clones a main-instance shape tree (root + descendants, looked up by id in
  * `objects`) into a fresh copy with new ids, offset by `(dx, dy)`, parented under
  * `parentId`/`frameId`. Every cloned node gets `shape-ref` pointing at its main-tree
- * counterpart (verified live: this applies to every node, root included); only the
- * root of the copy additionally gets `component-id`/`component-file` so Penpot
- * recognizes the copy as a component instance. Returns one `add-obj` change per
- * cloned node, in parent-before-child order.
+ * counterpart (see `toCopyNode`); the root of the copy additionally gets
+ * `component-id`/`component-file` and, unless the copy is `nested`, `component-root`,
+ * which is what tells Penpot a copy standing on its own from one inside another
+ * component. Returns one `add-obj` change per cloned node, in parent-before-child order.
  */
 export function cloneComponentInstance(params: {
   pageId: string
@@ -1646,9 +1919,12 @@ export function cloneComponentInstance(params: {
   frameId: string
   dx: number
   dy: number
+  /** The copy is placed inside another component (its main or a copy of it). */
+  nested?: boolean
 }): AddObjChange[] {
   const { pageId, objects, mainRootId, componentId, componentFileId, parentId, frameId, dx, dy } = params
   const changes: AddObjChange[] = []
+  const ids = new Map<string, string>()
 
   function cloneNode(
     mainId: string,
@@ -1659,55 +1935,29 @@ export function cloneComponentInstance(params: {
   ): string {
     const main = objects[mainId]
     if (!main) throw new Error(`Main instance shape ${mainId} not found in file`)
+    ids.set(mainId, newId)
 
     const obj: Record<string, unknown> = {
-      ...main,
+      ...translateShape(main, dx, dy),
       id: newId,
-      x: (main.x as number) + dx,
-      y: (main.y as number) + dy,
       'parent-id': newParentId,
       'frame-id': newFrameId,
-      'shape-ref': mainId,
     }
+    toCopyNode(obj, mainId)
     // Drop camelCase duplicates from the source (get-file returns camelCase; add-obj needs kebab-case).
+    obj.transform ??= IDENTITY_MATRIX
+    obj['transform-inverse'] = obj.transformInverse ?? obj['transform-inverse'] ?? IDENTITY_MATRIX
     delete obj.parentId
     delete obj.frameId
     delete obj.transformInverse
-    delete obj['transform-inverse']
-    delete obj.shapeRef
-    delete obj.componentId
-    delete obj.componentFile
-    delete obj.componentRoot
-    delete obj.mainInstance
-
-    // Rotation matrices are pivot-relative; a pure translation shifts the pivot by (dx, dy)
-    // while the rotation part (a, b, c, d) is unchanged.
-    const transform = (main.transform as Matrix) ?? IDENTITY_MATRIX
-    const transformInverse = (main.transformInverse as Matrix) ?? (main['transform-inverse'] as Matrix) ?? IDENTITY_MATRIX
-    obj.transform = { ...transform, e: transform.e + dx, f: transform.f + dy }
-    obj['transform-inverse'] = { ...transformInverse, e: transformInverse.e - dx, f: transformInverse.f - dy }
 
     if (isRoot) {
+      delete obj.componentId
+      delete obj.componentFile
       obj['component-id'] = componentId
       obj['component-file'] = componentFileId
-    } else {
-      obj['component-root'] = false
-      delete obj['main-instance']
+      if (!params.nested) obj['component-root'] = true
     }
-
-    const selrect = main.selrect as Rect & { x1: number; y1: number; x2: number; y2: number }
-    obj.selrect = {
-      x: selrect.x1 + dx,
-      y: selrect.y1 + dy,
-      width: selrect.width,
-      height: selrect.height,
-      x1: selrect.x1 + dx,
-      y1: selrect.y1 + dy,
-      x2: selrect.x2 + dx,
-      y2: selrect.y2 + dy,
-    }
-    const points = (main.points as Point[]) ?? []
-    obj.points = points.map((p) => ({ x: p.x + dx, y: p.y + dy }))
 
     const childIds = main.shapes ?? []
     const isFrame = main.type === 'frame'
@@ -1733,6 +1983,7 @@ export function cloneComponentInstance(params: {
   }
 
   cloneNode(mainRootId, parentId, frameId, true)
+  remapGridCells(changes, ids)
   return changes
 }
 
@@ -1740,16 +1991,25 @@ export function cloneComponentInstance(params: {
  * Deep-clones a plain shape tree (root + descendants, looked up by id in `objects`)
  * into a fresh copy with new ids, offset by `(dx, dy)`, optionally reparented under
  * `parentId`/`frameId` (defaults to the original root's own parent/frame, i.e. a
- * duplicate placed alongside the source). Unlike `cloneComponentInstance`, this
- * does NOT tag the copy as a component instance — no `shape-ref`/`component-id`/
- * `component-root`/`main-instance` are set or carried over, since this is plain
- * shape duplication (e.g. Penpot's own Ctrl+D), not a component copy. If the
- * source root itself happens to carry component/variant tags (it's a component's
- * main instance or an existing instance), those tags ARE carried over unchanged on
- * the clone, since blanking them would silently detach the duplicate from a
- * component it was actually meant to stay linked to; use
- * `penpot_add_component_instance` instead if a fresh, independent instance is
- * wanted. Returns one `add-obj` change per cloned node, in parent-before-child order.
+ * duplicate placed alongside the source). This is plain shape duplication (e.g.
+ * Penpot's own Ctrl+D): a plain shape gets no component tags. What a component
+ * needs is kept right, by the rules of Penpot's own duplicate:
+ * - the clone of a copy of a component is another copy of it, tags carried over;
+ * - the clone of a part of a copy that is not itself a component — a shape picked
+ *   out of one — is a plain shape, its link to the main and its override marks
+ *   gone; a component nested further down in it stays a copy of its component;
+ * - the clone of a component's main — on its own or inside a cloned board — is a
+ *   copy of that component (see `toCopyNode`), never a second main: a component
+ *   has one, and deleting a shape tagged as a main in Penpot's editor deletes the
+ *   component;
+ * - a component placed on its own is a component root (`component-root`), one
+ *   placed inside another component (see `into`) is not;
+ * - a nested copy that leaves the copy it was swapped into loses its swap slot;
+ * - nothing cloned is a variant or a board of variants, since those hold mains;
+ * - a grid board's cells hold the clones of the shapes they held.
+ * A nested copy that leaves its outer copy also has to be linked to its own
+ * component's main; that takes other pages and files, so the caller does it.
+ * Returns one `add-obj` change per cloned node, in parent-before-child order.
  */
 export function cloneShapes(params: {
   pageId: string
@@ -1759,53 +2019,80 @@ export function cloneShapes(params: {
   frameId?: string
   dx: number
   dy: number
+  /** Filled in with each source shape's id → its copy's id, for callers that clone several roots. */
+  ids?: Map<string, string>
+  /** What the clone's new parent is to a component; leave out for a parent that is part of none. */
+  into?: PlaceInComponent
 }): AddObjChange[] {
   const { pageId, objects, rootId, dx, dy } = params
   const changes: AddObjChange[] = []
+  const ids = params.ids ?? new Map<string, string>()
+  const into = params.into ?? { inCopy: false, inMain: false, inComponent: false }
 
   const sourceRoot = objects[rootId]
   if (!sourceRoot) throw new Error(`Shape ${rootId} not found in file`)
   const parentId = params.parentId ?? (sourceRoot['parent-id'] as string | undefined) ?? (sourceRoot.parentId as string)
   const frameId = params.frameId ?? (sourceRoot['frame-id'] as string | undefined) ?? (sourceRoot.frameId as string)
 
-  function cloneNode(sourceId: string, newParentId: string, newFrameId: string, newId: string = randomUUID()): string {
+  /**
+   * What a node needs to know of the nodes above it, cloned and not:
+   * - `ofMain`: it is part of a main that is being cloned as a copy;
+   * - `ofCopy`: it is part of a component copy that is being cloned as one;
+   * - `parent`: what its new parent is to a component;
+   * - `slotOpen`: no component root or nested copy has been met on the way down from the cloned root.
+   */
+  type Above = { ofMain: boolean; ofCopy: boolean; parent: PlaceInComponent; slotOpen: boolean }
+
+  function cloneNode(sourceId: string, newParentId: string, newFrameId: string, newId: string, above: Above): string {
     const source = objects[sourceId]
     if (!source) throw new Error(`Shape ${sourceId} not found in file`)
+    ids.set(sourceId, newId)
 
     const obj: Record<string, unknown> = {
-      ...source,
+      ...translateShape(source, dx, dy),
       id: newId,
-      x: (source.x as number) + dx,
-      y: (source.y as number) + dy,
       'parent-id': newParentId,
       'frame-id': newFrameId,
     }
+    const has = (key: string, kebab: string) => (source[key] ?? source[kebab]) !== undefined
+    const isMain = Boolean(source.mainInstance ?? source['main-instance'])
+    const isHead = has('componentId', 'component-id')
+    const ofMain = isMain || above.ofMain
+    const ofCopy = !ofMain && (above.ofCopy || isHead)
+    for (const key of VARIANT_KEYS) delete obj[key]
+    if (ofMain) {
+      toCopyNode(obj, sourceId)
+    } else if (!ofCopy) {
+      // Penpot's `detach-shape`.
+      for (const key of [
+        'componentId', 'component-id', 'componentFile', 'component-file', 'componentRoot', 'component-root',
+        'mainInstance', 'main-instance', 'remoteSynced', 'remote-synced', 'shapeRef', 'shape-ref', 'touched',
+      ]) {
+        delete obj[key]
+      }
+    } else if (above.slotOpen && isHead && !has('componentRoot', 'component-root') && !above.parent.inCopy && Array.isArray(obj.touched)) {
+      obj.touched = obj.touched.filter((group) => !String(group).startsWith('swap-slot-'))
+    }
+    if (isHead) {
+      delete obj.componentRoot
+      delete obj['component-root']
+      if (!above.parent.inComponent) obj['component-root'] = true
+    }
+    // What this node, cloned, is to a component, for its children.
+    const linked = ofMain || ofCopy
+    const inMain = above.parent.inMain && !isHead
+    const below: Above = {
+      ofMain,
+      ofCopy,
+      parent: { inCopy: linked, inMain, inComponent: linked || inMain },
+      slotOpen: above.slotOpen && !isHead,
+    }
     // Drop camelCase duplicates from the source (get-file returns camelCase; add-obj needs kebab-case).
+    obj.transform ??= IDENTITY_MATRIX
+    obj['transform-inverse'] = obj.transformInverse ?? obj['transform-inverse'] ?? IDENTITY_MATRIX
     delete obj.parentId
     delete obj.frameId
     delete obj.transformInverse
-
-    // Rotation matrices are pivot-relative; a pure translation shifts the pivot by (dx, dy)
-    // while the rotation part (a, b, c, d) is unchanged.
-    const transform = (source.transform as Matrix) ?? IDENTITY_MATRIX
-    const transformInverse =
-      (source.transformInverse as Matrix) ?? (source['transform-inverse'] as Matrix) ?? IDENTITY_MATRIX
-    obj.transform = { ...transform, e: transform.e + dx, f: transform.f + dy }
-    obj['transform-inverse'] = { ...transformInverse, e: transformInverse.e - dx, f: transformInverse.f - dy }
-
-    const selrect = source.selrect as Rect & { x1: number; y1: number; x2: number; y2: number }
-    obj.selrect = {
-      x: selrect.x1 + dx,
-      y: selrect.y1 + dy,
-      width: selrect.width,
-      height: selrect.height,
-      x1: selrect.x1 + dx,
-      y1: selrect.y1 + dy,
-      x2: selrect.x2 + dx,
-      y2: selrect.y2 + dy,
-    }
-    const points = (source.points as Point[]) ?? []
-    obj.points = points.map((p) => ({ x: p.x + dx, y: p.y + dy }))
 
     const childIds = source.shapes ?? []
     const isFrame = source.type === 'frame'
@@ -1825,11 +2112,12 @@ export function cloneShapes(params: {
     })
 
     childIds.forEach((childId, i) => {
-      cloneNode(childId, newId, isFrame ? newId : newFrameId, childNewIds[i]!)
+      cloneNode(childId, newId, isFrame ? newId : newFrameId, childNewIds[i]!, below)
     })
     return newId
   }
 
-  cloneNode(rootId, parentId, frameId)
+  cloneNode(rootId, parentId, frameId, randomUUID(), { ofMain: false, ofCopy: false, parent: into, slotOpen: true })
+  remapGridCells(changes, ids)
   return changes
 }

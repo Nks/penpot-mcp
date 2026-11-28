@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { extname } from 'node:path'
-import type { Change, MediaObject, PenpotRpcClient } from '../rpc-client.js'
+import type { Change, FileSummary, FileTypography, MediaObject, PenpotRpcClient } from '../rpc-client.js'
 import {
   addObj,
   addComponent,
@@ -33,6 +33,18 @@ import {
   frame,
   group,
   image,
+  mapTextNodes,
+  movObjects,
+  placeInComponent,
+  reorderChildrenChange,
+  shapeBounds,
+  shiftPositionData,
+  translateShape,
+  layoutItemAttrs,
+  unapplyTokens,
+  TOKENS_OVERRIDDEN_BY,
+  delObjTransit,
+  addObjTransit,
   path,
   rect,
   reorderChildren,
@@ -51,20 +63,32 @@ import {
   type ShapeBox,
   type ShapeDelta,
   type ShapeNode,
+  type TextContentNode,
   type TextParagraph,
   type TextRange,
 } from '../shape-builders.js'
 import {
+  buildInteractions,
+  interactionSchema,
+  prototypeCleanupChanges,
+  readInteractions,
+  remapClonedInteractions,
+  withDescendants,
+} from './prototype.js'
+import {
   colorValueSchema,
   loadTokenFile,
+  makeTokenLinker,
   numberValueSchema,
   resolveColor,
   resolveRadius,
   resolveShadow,
   resolveSpacing,
   shadowValueSchema,
+  type ColorValue,
   type NumberValue,
   type TokenFile,
+  type TokenLinker,
 } from './tokens.js'
 import type { ToolDefinition } from './project-files.js'
 import { loadFont, measureText, FontFetchError } from '../font-metrics.js'
@@ -270,7 +294,9 @@ const baseShapeFields = {
   height: z.number().positive(),
   rotation: z.number().default(0),
   parentId: z.string().default(ROOT_FRAME_ID),
-  frameId: z.string().default(ROOT_FRAME_ID),
+  /** The board (frame) the shape belongs to. Omit it: it follows from `parentId` — the parent itself
+   * if that is a board, otherwise the parent's own board. */
+  frameId: z.string().optional(),
   layoutItem: layoutItemSchema.optional(),
   /** Overall layer opacity (0-1). 1 = fully opaque. */
   opacity: z.number().min(0).max(1).optional(),
@@ -292,6 +318,12 @@ const baseShapeFields = {
    * `center`: stay vertically centered. `scale`: scale proportionally (default).
    */
   constraintsV: z.enum(['top', 'bottom', 'topbottom', 'center', 'scale']).optional(),
+  /**
+   * Prototype interactions: what the Penpot viewer does when the shape is clicked, hovered, etc.
+   * `{ destinationId }` alone is "on click, go to that board". The destination is a board at the
+   * top level of the same page — one that exists, or one made in this same call with an explicit `id`.
+   */
+  interactions: z.array(interactionSchema).optional(),
 }
 
 const rectShapeSchema = z.object({
@@ -320,6 +352,9 @@ const frameShapeSchema = z.object({
   shadows: shadowsSchema.optional(),
   /** Adds flex or grid auto-layout, controlling how this frame's children are positioned. */
   layout: layoutSchema.optional(),
+  /** Whether the Penpot viewer leaves this board out of its screens. Defaults to true for a board
+   * inside another board and false for one at the top level of the page, as in Penpot's editor. */
+  hideInViewer: z.boolean().optional(),
 })
 
 // ── Rich text schemas ─────────────────────────────────────────────────────────
@@ -329,9 +364,27 @@ const frameShapeSchema = z.object({
  * all style fields are optional overrides that take precedence over the parent paragraph's
  * defaults. Only specify what differs from the paragraph — unset fields inherit.
  */
+/**
+ * Link to a text style (typography asset) and to a Penpot font, accepted on a simple text shape,
+ * a paragraph, or a single range. Penpot keeps the style's values on the text itself, so
+ * penpot_add_shapes / penpot_batch fill them in from the style named by `typographyRefId`
+ * (`fillTextStyles`); a value given alongside wins over the style's.
+ */
+const textStyleLinkFields = {
+  /** Id of the text style (typography) this text is linked to. */
+  typographyRefId: z.string().uuid().optional(),
+  /** Id of the file that owns the text style: this file, or a linked library. */
+  typographyRefFile: z.string().uuid().optional(),
+  /** Penpot font id, e.g. `"gfont-inter"`, `"sourcesanspro"`, `"custom-<uuid>"`. */
+  fontId: z.string().optional(),
+  /** Penpot font variant id, e.g. `"regular"`, `"600"`, `"700italic"`. */
+  fontVariantId: z.string().optional(),
+}
+
 const textRangeSchema = z.object({
   /** The characters in this text run. */
   text: z.string(),
+  ...textStyleLinkFields,
   fontFamily: z.string().optional(),
   /** Font size in points, as a string (e.g. `"14"`). */
   fontSize: z.string().optional(),
@@ -357,6 +410,7 @@ const textRangeSchema = z.object({
  */
 const textParagraphSchema = z.object({
   textAlign: z.enum(['left', 'right', 'center', 'justify']).optional(),
+  ...textStyleLinkFields,
   fontFamily: z.string().optional(),
   fontSize: z.string().optional(),
   fontWeight: z.string().optional(),
@@ -395,6 +449,12 @@ const textShapeSchema = z.object({
   fontFamily: z.string().optional(),
   fontSize: z.string().optional(),
   fontWeight: z.string().optional(),
+  /** Horizontal alignment of a simple text (ignored when `paragraphs` is present — set it per paragraph
+   * there). It shows only in a box wider than the text, so a text aligned other than left defaults to
+   * `growType` "auto-height" (keeps the width given) instead of "auto-width". */
+  textAlign: z.enum(['left', 'right', 'center', 'justify']).optional(),
+  /** Simple text only (ignored when `paragraphs` is present — set them per paragraph/range there). */
+  ...textStyleLinkFields,
   /** Text color (legacy, ignored when `paragraphs` is present or when `paragraphs[].fills` is set). */
   fillColor: colorValueSchema.optional(),
   shadows: shadowsSchema.optional(),
@@ -436,7 +496,9 @@ const pathShapeSchema = z.object({
   name: z.string().min(1),
   rotation: z.number().default(0),
   parentId: z.string().default(ROOT_FRAME_ID),
-  frameId: z.string().default(ROOT_FRAME_ID),
+  /** The board (frame) the shape belongs to. Omit it: it follows from `parentId` — the parent itself
+   * if that is a board, otherwise the parent's own board. */
+  frameId: z.string().optional(),
   layoutItem: layoutItemSchema.optional(),
   /** Overall layer opacity (0-1). 1 = fully opaque. */
   opacity: z.number().min(0).max(1).optional(),
@@ -450,6 +512,8 @@ const pathShapeSchema = z.object({
   constraintsH: z.enum(['left', 'right', 'leftright', 'center', 'scale']).optional(),
   /** Vertical resize constraint. See `baseShapeFields.constraintsV` for values. */
   constraintsV: z.enum(['top', 'bottom', 'topbottom', 'center', 'scale']).optional(),
+  /** Prototype interactions. See `baseShapeFields.interactions`. */
+  interactions: z.array(interactionSchema).optional(),
   /** Ordered path segments. Bounding box (x/y/width/height) is computed automatically. */
   content: z.array(pathCommandSchema).min(1),
   fillColor: colorValueSchema.optional(),
@@ -594,20 +658,13 @@ function resolveFillSpecs(specs: z.infer<typeof fillsSchema> | undefined, tokens
  * with resolved `Fill[]` ready for the `text()` builder.
  */
 function resolveTextRange(range: z.infer<typeof textRangeSchema>, tokens: TokenFile): TextRange {
+  const { fillColor, fills, ...style } = range
   return {
-    text: range.text,
-    ...(range.fontFamily !== undefined && { fontFamily: range.fontFamily }),
-    ...(range.fontSize !== undefined && { fontSize: range.fontSize }),
-    ...(range.fontWeight !== undefined && { fontWeight: range.fontWeight }),
-    ...(range.fontStyle !== undefined && { fontStyle: range.fontStyle }),
-    ...(range.lineHeight !== undefined && { lineHeight: range.lineHeight }),
-    ...(range.letterSpacing !== undefined && { letterSpacing: range.letterSpacing }),
-    ...(range.textDecoration !== undefined && { textDecoration: range.textDecoration }),
-    ...(range.textTransform !== undefined && { textTransform: range.textTransform }),
-    fills: range.fills
-      ? resolveFillSpecs(range.fills, tokens)
-      : range.fillColor !== undefined
-        ? [{ 'fill-color': resolveColor(range.fillColor, tokens), 'fill-opacity': 1 }]
+    ...style,
+    fills: fills
+      ? resolveFillSpecs(fills, tokens)
+      : fillColor !== undefined
+        ? [{ 'fill-color': resolveColor(fillColor, tokens), 'fill-opacity': 1 }]
         : undefined,
   }
 }
@@ -621,20 +678,7 @@ function resolveParagraphsForBuilder(
   tokens: TokenFile,
 ): TextParagraph[] {
   return paragraphs.map((para): TextParagraph => ({
-    ...(para.textAlign !== undefined && { textAlign: para.textAlign }),
-    ...(para.fontFamily !== undefined && { fontFamily: para.fontFamily }),
-    ...(para.fontSize !== undefined && { fontSize: para.fontSize }),
-    ...(para.fontWeight !== undefined && { fontWeight: para.fontWeight }),
-    ...(para.fontStyle !== undefined && { fontStyle: para.fontStyle }),
-    ...(para.lineHeight !== undefined && { lineHeight: para.lineHeight }),
-    ...(para.letterSpacing !== undefined && { letterSpacing: para.letterSpacing }),
-    ...(para.textDecoration !== undefined && { textDecoration: para.textDecoration }),
-    ...(para.textTransform !== undefined && { textTransform: para.textTransform }),
-    fills: para.fills
-      ? resolveFillSpecs(para.fills, tokens)
-      : para.fillColor !== undefined
-        ? [{ 'fill-color': resolveColor(para.fillColor, tokens), 'fill-opacity': 1 }]
-        : undefined,
+    ...resolveTextRange({ ...para, text: '' }, tokens),
     ranges: para.ranges.map((range) => resolveTextRange(range, tokens)),
   }))
 }
@@ -683,7 +727,73 @@ function resolveLayoutItem(item: z.infer<typeof layoutItemSchema> | undefined, t
   }
 }
 
-function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, unknown> {
+/**
+ * Whether any of these alignments needs a box to show in. An "auto-width" text's box hugs its
+ * text, so centring or right-aligning inside it changes nothing (seen in exports: alignment
+ * stored, text still at the left). A text given such an alignment and no grow mode of its own is
+ * made "auto-height" instead: it keeps the width it was given and aligns within that.
+ */
+function needsBox(...alignments: Array<string | undefined>): boolean {
+  return alignments.some((align) => align !== undefined && align !== 'left')
+}
+
+/** The colour of a fill spec if it is a solid one. */
+function solidColorOf(fill: z.infer<typeof fillSpecSchema> | undefined): ColorValue | undefined {
+  return fill?.type === 'solid' ? fill.color : undefined
+}
+
+/**
+ * The Penpot token links a new shape gets for its fill and stroke colour (see `makeTokenLinker`).
+ * A token names the whole fill, so a text is linked only when every paragraph and range that
+ * sets a colour sets the same one.
+ */
+function colorTokenLinks(spec: ShapeSpec, link: TokenLinker | undefined): Record<string, string> {
+  if (!link) return {}
+  const shape = spec as {
+    fillColor?: ColorValue
+    fills?: z.infer<typeof fillsSchema>
+    stroke?: { color: ColorValue }
+    paragraphs?: z.infer<typeof textParagraphSchema>[]
+  }
+  let fillColor: ColorValue | undefined
+  if (shape.paragraphs) {
+    const nodes = shape.paragraphs.flatMap((para) => [para, ...para.ranges])
+    const colors = nodes.flatMap((node) => (node.fillColor === undefined ? [] : [node.fillColor]))
+    const distinct = new Set(colors.map((color) => JSON.stringify(color)))
+    if (distinct.size === 1 && !nodes.some((node) => node.fills)) fillColor = colors[0]
+  } else {
+    fillColor = shape.fills ? solidColorOf(shape.fills[0]) : shape.fillColor
+  }
+  const fill = link(fillColor)
+  const stroke = link(shape.stroke?.color)
+  return { ...(fill && { fill }), ...(stroke && { 'stroke-color': stroke }) }
+}
+
+/**
+ * `objects` is the page the shape goes on, plus whatever else the same call creates: where the
+ * destinations of the shape's interactions are looked up.
+ */
+function buildShapeObject(
+  spec: ShapeSpec,
+  tokens: TokenFile,
+  link?: TokenLinker,
+  objects: Record<string, unknown> = {},
+  toolName = 'penpot_add_shapes',
+): Record<string, unknown> {
+  const links = colorTokenLinks(spec, link)
+  const obj = buildShape(spec, tokens)
+  if (Object.keys(links).length > 0) obj['applied-tokens'] = links
+  // The viewer lists every board it is not told to hide as a screen of its own, so Penpot's
+  // editor hides a board drawn inside another board. So does this.
+  if (spec.type === 'frame' && (spec.hideInViewer ?? (spec.frameId ?? ROOT_FRAME_ID) !== ROOT_FRAME_ID)) obj['hide-in-viewer'] = true
+  if (spec.interactions?.length) {
+    const shape = { id: obj.id as string, type: spec.type, frameId: spec.frameId }
+    obj.interactions = buildInteractions(spec.interactions, shape, objects as Record<string, Record<string, unknown>>, toolName)
+  }
+  return obj
+}
+
+function buildShape(spec: ShapeSpec, tokens: TokenFile): Record<string, unknown> {
   switch (spec.type) {
     case 'rect':
       return rect({
@@ -695,7 +805,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -721,7 +835,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         layout: resolveLayout(spec.layout, tokens),
         constraintsH: spec.constraintsH,
@@ -748,7 +866,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -757,9 +879,16 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         fontFamily: spec.fontFamily,
         fontSize: spec.fontSize,
         fontWeight: spec.fontWeight,
+        textAlign: spec.textAlign,
+        typographyRefId: spec.typographyRefId,
+        typographyRefFile: spec.typographyRefFile,
+        fontId: spec.fontId,
+        fontVariantId: spec.fontVariantId,
         fillColor: spec.fillColor ? resolveColor(spec.fillColor, tokens) : undefined,
         shadows: resolveShadows(spec.shadows, tokens),
-        growType: spec.growType,
+        growType:
+          spec.growType ??
+          (needsBox(spec.textAlign, ...(spec.paragraphs ?? []).map((para) => para.textAlign)) ? 'auto-height' : undefined),
         verticalAlign: spec.verticalAlign,
       })
     case 'circle':
@@ -772,7 +901,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -790,7 +923,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         name: spec.name,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -813,7 +950,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -836,7 +977,11 @@ function buildShapeObject(spec: ShapeSpec, tokens: TokenFile): Record<string, un
         height: spec.height,
         rotation: spec.rotation,
         parentId: spec.parentId,
-        frameId: spec.frameId,
+        frameId: spec.frameId ?? ROOT_FRAME_ID,
+        opacity: spec.opacity,
+        hidden: spec.hidden,
+        blocked: spec.blocked,
+        blendMode: spec.blendMode,
         layoutItem: resolveLayoutItem(spec.layoutItem, tokens),
         constraintsH: spec.constraintsH,
         constraintsV: spec.constraintsV,
@@ -922,6 +1067,187 @@ const deletePageTool: ToolDefinition<z.infer<typeof deletePageInput>> = {
   },
 }
 
+// ── Text styles ───────────────────────────────────────────────────────────────
+
+/** The font values a text style gives the text that uses it, named as the text schemas name them. */
+function textStyleValues(style: FileTypography) {
+  return {
+    fontId: style.fontId,
+    fontFamily: style.fontFamily,
+    fontVariantId: style.fontVariantId,
+    fontSize: style.fontSize,
+    fontWeight: style.fontWeight,
+    fontStyle: style.fontStyle,
+    lineHeight: style.lineHeight,
+    letterSpacing: style.letterSpacing,
+    textTransform: style.textTransform,
+  }
+}
+
+type TextStyleRef = { typographyRefId?: string; typographyRefFile?: string }
+
+/**
+ * Fills in the text of `specs` that names a text style (`typographyRefId`) with that style's font
+ * values, so a caller can link a style with the one id. Penpot stores the values on the text
+ * itself and does not read them from the style. A value the caller gave wins over the style's.
+ * The style is looked up in `typographyRefFile` (a linked library) or, without one, in this file.
+ */
+async function fillTextStyles(client: PenpotRpcClient, file: FileSummary, specs: ShapeSpec[]): Promise<ShapeSpec[]> {
+  const stylesByFile = new Map([[file.id, file.data.typographies ?? {}]])
+  const fill = async <T extends TextStyleRef>(node: T): Promise<T> => {
+    if (!node.typographyRefId) return node
+    const owner = node.typographyRefFile ?? file.id
+    if (!stylesByFile.has(owner)) stylesByFile.set(owner, (await client.getFile(owner)).data.typographies ?? {})
+    const style = stylesByFile.get(owner)![node.typographyRefId]
+    if (!style) {
+      throw new Error(
+        `Text style ${node.typographyRefId} not found in file ${owner}. Use penpot_list_text_styles to see the styles available.`,
+      )
+    }
+    const given = Object.fromEntries(Object.entries(node).filter(([, value]) => value !== undefined))
+    return { ...textStyleValues(style), typographyRefFile: owner, ...given } as unknown as T
+  }
+
+  return Promise.all(
+    specs.map(async (spec): Promise<ShapeSpec> => {
+      if (spec.type !== 'text') return spec
+      if (spec.paragraphs) {
+        const paragraphs = await Promise.all(
+          spec.paragraphs.map(async (para) => ({ ...(await fill(para)), ranges: await Promise.all(para.ranges.map(fill)) })),
+        )
+        return { ...spec, paragraphs }
+      }
+      if (!spec.typographyRefId) return spec
+      // A simple text carries only family, size and weight; a style also sets line height,
+      // letter spacing and case, so a styled one is built as a single styled paragraph.
+      const { characters = '', fillColor, fontFamily, fontSize, fontWeight, textAlign, typographyRefId, typographyRefFile, fontId, fontVariantId, ...rest } = spec
+      const style = await fill({ typographyRefId, typographyRefFile, fontId, fontVariantId, fontFamily, fontSize, fontWeight, fillColor })
+      return { ...rest, paragraphs: [{ ...style, textAlign, ranges: [{ text: characters }] }] } as ShapeSpec
+    }),
+  )
+}
+
+const listTextStylesInput = z.object({
+  fileId: z.string().min(1),
+  /** Also list the text styles of the libraries this file is linked to. Default: true — a design system's styles usually live in a library. */
+  includeLibraries: z.boolean().default(true),
+})
+
+const listTextStyles: ToolDefinition<z.infer<typeof listTextStylesInput>> = {
+  name: 'penpot_list_text_styles',
+  description:
+    'List the text styles (Penpot "typographies") of a file and, by default, of the libraries it is linked to: ' +
+    'each style\'s name and font values, with the "typographyRefId"/"typographyRefFile" pair that links a text to ' +
+    'it. Pass that pair on a text shape, paragraph or range in penpot_add_shapes / penpot_batch and the style\'s ' +
+    'font, size, weight, line height, letter spacing and case are filled in for you.',
+  inputSchema: listTextStylesInput,
+  handler: async (client, { fileId, includeLibraries }) => {
+    const file = await client.getFile(fileId)
+    const stylesOf = (owner: FileSummary, libraryFileName?: string) =>
+      Object.values(owner.data.typographies ?? {}).map((style) => ({
+        typographyRefId: style.id,
+        typographyRefFile: owner.id,
+        name: style.name,
+        path: style.path ?? undefined,
+        ...textStyleValues(style),
+        libraryFileName,
+      }))
+
+    const own = stylesOf(file)
+    if (!includeLibraries) return { textStyles: own }
+    const libraries = await client.getFileLibraries(fileId)
+    const fromLibraries = await Promise.all(libraries.map(async (entry) => stylesOf(await client.getFile(entry.id), entry.name)))
+    return { textStyles: [...own, ...fromLibraries.flat()] }
+  },
+}
+
+/**
+ * The board a shape placed under `parentId` belongs to: the parent itself if it is a board
+ * (frame), otherwise the parent's own board. A child of a board that names the page root as its
+ * frame instead is in two places at once, and Penpot does not draw it with the board's content.
+ */
+function frameOf(objects: Record<string, Record<string, unknown> | undefined>, parentId: string): string {
+  const parent = objects[parentId]
+  if (!parent || parentId === ROOT_FRAME_ID) return ROOT_FRAME_ID
+  if (parent.type === 'frame') return parentId
+  return ((parent.frameId ?? parent['frame-id']) as string | undefined) ?? ROOT_FRAME_ID
+}
+
+type PageObjects = Record<string, ShapeNode>
+/** The shapes above `shape`, itself included, that are components — a copy's or a main's root — outermost first. */
+function headsAbove(objects: PageObjects, shape: ShapeNode): ShapeNode[] {
+  const heads: ShapeNode[] = []
+  const seen = new Set<string>()
+  for (let at: ShapeNode | undefined = shape; at && at.id !== ROOT_FRAME_ID && !seen.has(at.id); at = objects[at.parentId as string]) {
+    if (at.componentId !== undefined) heads.unshift(at)
+    seen.add(at.id)
+  }
+  return heads
+}
+
+/**
+ * How many copies a shape leaves when it goes from where it is to under `newParent`: Penpot's
+ * `get-nesting-level-delta`. The copies above it are counted outermost first, and one the new
+ * parent is inside of as well is not left. `newParent` is undefined for the top of a page, and
+ * for a parent on another page, which shares none.
+ */
+export function nestingLevelDelta(objects: PageObjects, shape: ShapeNode, newParent?: ShapeNode): number {
+  const copies = (of: ShapeNode) => headsAbove(objects, of).filter((head) => head.shapeRef !== undefined)
+  const from = copies(shape).filter((head) => head.id !== shape.id)
+  const to = newParent ? copies(newParent) : []
+  let shared = 0
+  while (shared < from.length && from[shared]!.id === to[shared]?.id) shared++
+  return from.length - shared
+}
+
+/**
+ * The shape a copy's node should be linked to once it has left `levels` of the copies it was
+ * nested in: Penpot's `advance-shape-ref`. A node of a nested copy is linked to its place in the
+ * outer component's main, which is linked in turn to the next main, and so on to the nested
+ * component's own; each level left is one step along that chain. Undefined when the chain cannot
+ * be followed, in which case the link is left alone. `loadFile` gives a file by id (a component
+ * may live in a library), `at` is where `shape` is.
+ */
+export async function advanceShapeRef(
+  loadFile: (fileId: string) => Promise<FileSummary>,
+  shape: ShapeNode,
+  at: { objects: PageObjects; fileId: string },
+  levels: number,
+): Promise<string | undefined> {
+  // The shape `shape` is linked to: looked for in the main of each component above it, outermost first.
+  let ref: { shape: ShapeNode; objects: PageObjects; fileId: string } | undefined
+  for (const head of headsAbove(at.objects, shape)) {
+    const fileId = (head.componentFile as string | undefined) ?? at.fileId
+    const owner = await loadFile(fileId)
+    const component = owner.data.components?.[head.componentId as string]
+    const objects = component && (owner.data.pagesIndex[component.mainInstancePage]?.objects as PageObjects | undefined)
+    const found = objects?.[shape.shapeRef as string]
+    if (found) {
+      ref = { shape: found, objects: objects!, fileId }
+      break
+    }
+  }
+  if (!ref) return undefined
+  if (ref.shape.shapeRef === undefined || levels <= 0) return ref.shape.id
+  return advanceShapeRef(loadFile, ref.shape, ref, levels - 1)
+}
+
+/**
+ * `specs` with each missing `frameId` filled in from its parent (see `frameOf`). A spec may name
+ * an earlier one in the list as its parent, by that one's explicit `id`.
+ */
+function withFrames<T extends { id?: string; parentId: string; frameId?: string }>(
+  specs: T[],
+  objects: Record<string, unknown> | undefined,
+): T[] {
+  const known = { ...objects } as Record<string, Record<string, unknown>>
+  return specs.map((spec) => {
+    const framed = { ...spec, frameId: spec.frameId ?? frameOf(known, spec.parentId) }
+    if (spec.id) known[spec.id] = framed
+    return framed
+  })
+}
+
 function makeAddShapesInput(tokensPath: string) {
   return z.object({
     fileId: z.string().min(1),
@@ -952,15 +1278,26 @@ function makeAddShapes(defaultTokensPath: string): ToolDefinition<z.infer<Return
       'blur, spread } object or a { token: "name" } reference into the token file\'s "shadows" table). Shapes ' +
       'may be rotated via the "rotation" field (degrees, clockwise, about the shape\'s center). Frames may ' +
       'declare flex or grid auto-layout via "layout"; any shape may set "layoutItem" to control its own ' +
-      'placement within an auto-layout parent (sizing, alignment, margins, and, for grid parents, row/column).',
+      'placement within an auto-layout parent (sizing, alignment, margins, and, for grid parents, row/column). ' +
+      'To use a text style, give a text (or one of its paragraphs/ranges) the style\'s "typographyRefId" — plus ' +
+      '"typographyRefFile" when the style lives in a linked library — as listed by penpot_list_text_styles: the ' +
+      'style\'s font, size, weight, line height, letter spacing and case are filled in, and any of those you pass ' +
+      'yourself wins. "fontId"/"fontVariantId" name a Penpot font directly. ' +
+      'Any shape may carry prototype "interactions" — what the Penpot viewer does when it is clicked or hovered: ' +
+      '{ destinationId } alone means "on click, go to that board"; "eventType" (click, mouse-enter, mouse-leave, ' +
+      'after-delay on a board…) and "actionType" (navigate, open-overlay, toggle-overlay, close-overlay, ' +
+      'prev-screen, open-url) say otherwise, and "animation" adds a dissolve/slide/push. A destination is a board ' +
+      'at the top level of the page. Name a prototype\'s starting board with penpot_set_flow. A board made inside ' +
+      'another board is hidden from the viewer\'s list of screens unless "hideInViewer" is false.',
     inputSchema: makeAddShapesInput(defaultTokensPath),
     handler: async (client, { fileId, pageId, shapes, tokensPath }) => {
       const tokens = await loadTokenFile(tokensPath)
       const file = await client.getFile(fileId)
-      const changes = shapes.map((spec) => {
-        const obj = buildShapeObject(spec, tokens)
-        return addObj(pageId, obj)
-      })
+      const framed = withFrames(await fillTextStyles(client, file, shapes), file.data.pagesIndex[pageId]?.objects)
+      const link = makeTokenLinker(file.data, tokens)
+      // A link may lead to a board made in this same call, wherever in the list that board is.
+      const known = { ...file.data.pagesIndex[pageId]?.objects, ...Object.fromEntries(framed.flatMap((spec) => (spec.id ? [[spec.id, spec]] : []))) }
+      const changes = framed.map((spec) => addObj(pageId, buildShapeObject(spec, tokens, link, known)))
       const result = await client.updateFile(fileId, file.revn, file.vern, changes)
       return { shapeIds: changes.map((c) => c.id), revn: result.revn }
     },
@@ -995,6 +1332,10 @@ const shapePatchSchema = z.object({
   shadows: shadowsSchema.optional(),
   /** Removes all shadows from the shape. Ignored if `shadows` is also given. */
   clearShadows: z.boolean().optional(),
+  /** Text shapes only: horizontal alignment, set on every paragraph. Ignored when `paragraphs` is given.
+   * An "auto-width" text becomes "auto-height" unless `growType` says otherwise, since alignment only
+   * shows in a box wider than the text. */
+  textAlign: z.enum(['left', 'right', 'center', 'justify']).optional(),
   /** Text shapes only: replaces the shape's text content/font. Ignored for other types. */
   characters: z.string().optional(),
   fontFamily: z.string().optional(),
@@ -1044,9 +1385,23 @@ const shapePatchSchema = z.object({
   /** Any shape: sets or replaces the shape's placement within its parent auto-layout frame.
    * When provided, fully replaces any existing layoutItem attrs on the shape. */
   layoutItem: layoutItemSchema.optional(),
+  /** Replaces the shape's prototype interactions with this list (same schema as penpot_add_shapes).
+   * To add one, pass the existing ones — as penpot_get_shape returns them — along with it. */
+  interactions: z.array(interactionSchema).optional(),
+  /** Removes all the shape's interactions. Ignored if `interactions` is also given. */
+  clearInteractions: z.boolean().optional(),
+  /** Frame shapes only: whether the Penpot viewer leaves this board out of its screens. */
+  hideInViewer: z.boolean().optional(),
 })
 
 type ShapePatch = z.infer<typeof shapePatchSchema>
+
+/** Patch fields that leave where a text's glyphs were laid out as it is (see `shiftPositionData`). */
+const LAYOUT_NEUTRAL_FIELDS = new Set([
+  'x', 'y', 'name', 'opacity', 'hidden', 'blocked', 'blendMode', 'constraintsH', 'constraintsV',
+  'layoutItem', 'shadows', 'clearShadows', 'fillColor', 'fillOpacity', 'fills',
+  'interactions', 'clearInteractions', 'hideInViewer',
+])
 
 /**
  * Builds the `add-obj` change that applies `patch` on top of `existing`, shared by
@@ -1058,11 +1413,25 @@ type ShapePatch = z.infer<typeof shapePatchSchema>
 function buildUpdateChange(
   pageId: string,
   patch: ShapePatch,
-  existing: ShapeNode,
+  original: ShapeNode,
   tokens: TokenFile,
   toolName: string,
+  link?: TokenLinker,
+  /** The page's shapes, where the destinations of `patch.interactions` are looked up. */
+  objects: Record<string, Record<string, unknown> | undefined> = {},
 ): ReturnType<typeof addObj> {
+  // A path's or bool's geometry is its content, in page coordinates: to move one is to move that.
+  const movesPath =
+    (original.type === 'path' || original.type === 'bool') &&
+    patch.content === undefined &&
+    (patch.x !== undefined || patch.y !== undefined)
+  const existing = (
+    movesPath
+      ? translateShape(original, (patch.x ?? (original.x as number)) - (original.x as number), (patch.y ?? (original.y as number)) - (original.y as number))
+      : original
+  ) as ShapeNode
   const current = extractEditableFields(existing)
+  const fillsPatched = patch.fills !== undefined || patch.fillColor !== undefined
 
   // Resolved layoutItem — if provided in the patch, fully replaces the existing layoutItem
   // attrs on the rebuilt `obj`; if absent, the existing camelCase layoutItem fields in
@@ -1117,38 +1486,71 @@ function buildUpdateChange(
       layout: patch.layout !== undefined ? resolveLayout(patch.layout, tokens) : undefined,
     })
     obj.shapes = existing.shapes ?? []
+    obj['hide-fill-on-export'] = existing.hideFillOnExport ?? existing['hide-fill-on-export'] ?? false
   } else if (existing.type === 'text') {
     // Resolve grow-type and vertical-align: patch overrides current; current falls back from existing.
-    const resolvedGrowType = patch.growType ?? current.growType
-    const resolvedVerticalAlign = patch.verticalAlign ?? current.verticalAlign
+    const aligned = needsBox(patch.textAlign, ...(patch.paragraphs ?? []).map((para) => para.textAlign))
+    const growType = (patch.growType ??
+      (aligned && (current.growType ?? 'auto-width') === 'auto-width' ? 'auto-height' : current.growType)) as
+      | 'auto-width'
+      | 'auto-height'
+      | 'fixed'
+      | undefined
+    const verticalAlign = (patch.verticalAlign ?? current.verticalAlign) as 'top' | 'center' | 'bottom' | undefined
 
     if (patch.paragraphs) {
       // Rich text patch: replace entire content with resolved paragraphs.
       obj = text({
         ...mergedFields,
         paragraphs: resolveParagraphsForBuilder(patch.paragraphs, tokens),
-        growType: resolvedGrowType as 'auto-width' | 'auto-height' | 'fixed' | undefined,
-        verticalAlign: resolvedVerticalAlign as 'top' | 'center' | 'bottom' | undefined,
-      })
-    } else if (current.paragraphs && !patch.characters && patch.fontFamily === undefined && patch.fontSize === undefined && patch.fontWeight === undefined) {
-      // No text content fields in the patch and the existing shape has rich text — preserve it.
-      obj = text({
-        ...mergedFields,
-        paragraphs: current.paragraphs,
-        growType: resolvedGrowType as 'auto-width' | 'auto-height' | 'fixed' | undefined,
-        verticalAlign: resolvedVerticalAlign as 'top' | 'center' | 'bottom' | undefined,
+        growType,
+        verticalAlign,
       })
     } else {
-      // Legacy mode: single-paragraph content built from characters/font fields.
       obj = text({
         ...mergedFields,
         characters: patch.characters ?? current.characters ?? '',
         fontFamily: patch.fontFamily ?? current.fontFamily,
         fontSize: patch.fontSize ?? current.fontSize,
         fontWeight: patch.fontWeight ?? current.fontWeight,
-        growType: resolvedGrowType as 'auto-width' | 'auto-height' | 'fixed' | undefined,
-        verticalAlign: resolvedVerticalAlign as 'top' | 'center' | 'bottom' | undefined,
+        growType,
+        verticalAlign,
       })
+      if (existing.content) {
+        // Edit the content tree get-file returned instead of the one `text()` just built from
+        // scratch: a rebuild only knows the attributes the builders model, so it silently drops
+        // text-style links, font ids and library colour refs — and, having its own fills, ignored
+        // a fill patch altogether.
+        const fontPatch = {
+          ...(patch.fontFamily !== undefined && { fontFamily: patch.fontFamily }),
+          ...(patch.fontSize !== undefined && { fontSize: patch.fontSize }),
+          ...(patch.fontWeight !== undefined && { fontWeight: patch.fontWeight }),
+        }
+        // Changing a font field by hand detaches the text style, as it does in Penpot's editor;
+        // a new family or weight also outdates the font ids, which would otherwise win over it.
+        const outdated = [
+          ...(Object.keys(fontPatch).length > 0 ? ['typographyRefId', 'typographyRefFile'] : []),
+          ...(patch.fontFamily !== undefined || patch.fontWeight !== undefined ? ['fontId', 'fontVariantId'] : []),
+        ]
+        let content = existing.content as TextContentNode
+        if (patch.characters !== undefined) {
+          // One paragraph, one run, in the style of the first run.
+          const set = content.children?.[0]
+          const paragraph = set?.children?.[0]
+          const run = { ...paragraph?.children?.[0], text: patch.characters }
+          content = { ...content, children: [{ ...set, children: [{ ...paragraph, children: [run] }] }] }
+        }
+        if (patch.verticalAlign !== undefined) content = { ...content, verticalAlign: patch.verticalAlign }
+        obj.content = mapTextNodes(content, (node) => {
+          const next: TextContentNode = { ...node, ...fontPatch, ...(fillsPatched && { fills: mergedFills }) }
+          if (patch.textAlign !== undefined && node.type === 'paragraph') next.textAlign = patch.textAlign
+          for (const key of outdated) delete next[key]
+          return next
+        })
+      }
+      // `text()` always emits fills (black by default); without a fill patch the shape keeps its own.
+      if (fillsPatched) obj.fills = mergedFills
+      else delete obj.fills
     }
   } else if (existing.type === 'rect') {
     obj = rect(mergedFields)
@@ -1158,9 +1560,31 @@ function buildUpdateChange(
     const boolType = (patch.boolType ?? (existing['bool-type'] as BoolType | undefined) ?? 'union') as BoolType
     obj = bool({ ...mergedFields, boolType })
     obj.shapes = existing.shapes ?? []
+  } else if (existing.type === 'path' && patch.content === undefined && !Array.isArray(existing.content)) {
+    // The path's content is as get-file returns it — an SVG path string — and the patch doesn't
+    // replace it, so there is no geometry to rebuild: the shape keeps its own (moved above, if
+    // the patch moved it). width/height/rotation are not settable on a path.
+    obj = {
+      id: patch.shapeId,
+      type: 'path',
+      name: patch.name ?? current.name,
+      'parent-id': parentId,
+      'frame-id': frameId,
+      'transform-inverse': existing.transformInverse ?? existing['transform-inverse'],
+      ...(patch.opacity !== undefined && { opacity: patch.opacity }),
+      ...(patch.hidden !== undefined && { hidden: patch.hidden }),
+      ...(patch.blocked !== undefined && { blocked: patch.blocked }),
+      ...(patch.blendMode !== undefined && { 'blend-mode': patch.blendMode }),
+      ...(patch.constraintsH !== undefined && { 'constraints-h': patch.constraintsH }),
+      ...(patch.constraintsV !== undefined && { 'constraints-v': patch.constraintsV }),
+      fills: mergedFills,
+      strokes: mergedStrokes,
+      shadows: mergedShadows,
+      ...layoutItemAttrs(resolvedLayoutItem),
+    }
   } else if (existing.type === 'path') {
-    // Path geometry (x/y/width/height) is always derived from path content — direct x/y/width/height
-    // patches are ignored. Provide new `content` in the patch to relocate or reshape the path.
+    // Path geometry (x/y/width/height) is always derived from path content — x/y move the content,
+    // width/height are ignored. Provide new `content` in the patch to reshape the path.
     const pathContent = (patch.content as PathCommand[] | undefined) ?? (existing.content as PathCommand[] | undefined) ?? []
     obj = path({
       id: patch.shapeId,
@@ -1268,13 +1692,113 @@ function buildUpdateChange(
   // (same pattern as `cloneComponentInstance`). Nested keys (fillColor/strokeColor/etc. inside
   // fills/strokes array elements) aren't top-level shape keys, so there's no stale twin to strip —
   // `obj.fills`/`obj.strokes` fully replace `existing.fills`/`existing.strokes` via the spread.
+  // What the patch doesn't set stays exactly as the shape has it, rather than as the builders
+  // would write it afresh: an empty `fills` stays empty (a frame builder's default is white), and
+  // fills, strokes and shadows keep what the builders don't model — library colour links, caps.
+  if (!fillsPatched && !patch.paragraphs) delete obj.fills
+  if (patch.stroke === undefined && !patch.clearStroke) delete obj.strokes
+  if (patch.shadows === undefined && !patch.clearShadows) delete obj.shadows
+
   const merged: Record<string, unknown> = { ...existing, ...obj }
   delete merged.parentId
   delete merged.frameId
   delete merged.transformInverse
   delete merged.hideFillOnExport
   delete merged.growType
+
+  // Both are stored under the name get-file returned them by, so there is no twin key to strip.
+  if (patch.interactions?.length) {
+    merged.interactions = buildInteractions(patch.interactions, { id: patch.shapeId, type: existing.type, frameId }, objects, toolName)
+  } else if (patch.interactions || patch.clearInteractions) {
+    delete merged.interactions
+  }
+  if (patch.hideInViewer !== undefined && existing.type === 'frame') {
+    // Penpot keeps the flag only while it is set.
+    if (patch.hideInViewer) merged.hideInViewer = true
+    else delete merged.hideInViewer
+  }
+
+  const patched = Object.entries(patch).flatMap(([field, value]) => (value !== undefined && field !== 'shapeId' ? [field] : []))
+  // A value set by hand is no longer the token's.
+  unapplyTokens(merged, patched.flatMap((field) => TOKENS_OVERRIDDEN_BY[field] ?? []))
+  // …unless it was given as a token Penpot has with that very colour: then it is linked to it.
+  const fillToken = link?.(patch.fills !== undefined ? solidColorOf(patch.fills[0]) : patch.fillColor)
+  const strokeToken = link?.(patch.stroke?.color)
+  if (fillToken || strokeToken) {
+    merged.appliedTokens = {
+      ...(merged.appliedTokens as Record<string, unknown> | undefined),
+      ...(fillToken && { fill: fillToken }),
+      ...(strokeToken && { strokeColor: strokeToken }),
+    }
+  }
+  if (existing.type === 'text') {
+    // The cached glyph layout survives a move (shifted along) and a recolour (its runs carry
+    // their own fills). An edit to the characters, font or box leaves it wrong, so it is dropped.
+    // A text without one renders, but Penpot's SVG export only handles text that has it.
+    if (patched.every((field) => LAYOUT_NEUTRAL_FIELDS.has(field))) {
+      shiftPositionData(merged, (merged.x as number) - (existing.x as number), (merged.y as number) - (existing.y as number))
+      if ((patch.fills !== undefined || patch.fillColor !== undefined) && Array.isArray(merged.positionData)) {
+        merged.positionData = merged.positionData.map((run: object) => ({ ...run, fills: merged.fills }))
+      }
+    } else {
+      delete merged.positionData
+    }
+  }
   return addObj(pageId, merged)
+}
+
+/** The patch fields that change how a text is laid out, and so how much room it needs. */
+const TEXT_LAYOUT_FIELDS = ['characters', 'paragraphs', 'fontFamily', 'fontSize', 'fontWeight'] as const
+
+/**
+ * Gives a text that grows with its content ("auto-height" or "auto-width") the size its content
+ * now needs. Penpot's editor does this in the browser as you type; a change made here reaches
+ * Penpot with whatever size the shape had, so the text is measured the way penpot_measure_text
+ * measures it — the first run's font, the box's width for "auto-height" — and the shape's size
+ * and box are set from that. Mutates `obj`, the shape about to be sent. Returns why it could not
+ * resize it, if it could not: measuring needs the font (Google Fonts, or the team's own fonts).
+ */
+async function regrowText(client: PenpotRpcClient, obj: Record<string, unknown>): Promise<string | undefined> {
+  const growType = (obj['grow-type'] ?? obj.growType) as string | undefined
+  if (obj.type !== 'text' || (growType !== 'auto-height' && growType !== 'auto-width')) return undefined
+
+  const paragraphs = (obj.content as TextContentNode | undefined)?.children?.[0]?.children ?? []
+  const firstRun = paragraphs[0]?.children?.[0]
+  // The content is either as get-file returned it (camelCase) or freshly built (kebab-case).
+  const style = (camel: string, kebab: string) =>
+    (firstRun?.[camel] ?? firstRun?.[kebab] ?? paragraphs[0]?.[camel] ?? paragraphs[0]?.[kebab]) as string | undefined
+  const fontSize = Number(style('fontSize', 'font-size') ?? 14)
+  const lineHeight = Number(style('lineHeight', 'line-height') ?? 1.2) || 1.2
+  const characters = paragraphs.map((para) => (para.children ?? []).map((run) => run.text ?? '').join('')).join('\n')
+
+  let font
+  try {
+    font = await loadFont(style('fontFamily', 'font-family') ?? 'Inter', style('fontWeight', 'font-weight') ?? '400', client)
+  } catch (err) {
+    return err instanceof Error ? err.message : 'the font could not be loaded'
+  }
+  const boxWidth = obj.width as number
+  const measured = measureText(font, characters, fontSize, growType === 'auto-height' ? boxWidth : undefined)
+  const width = growType === 'auto-width' ? Math.ceil(measured.width) : boxWidth
+  // A line is as tall as the font size times the text's line height (Penpot's default is 1.2).
+  const height = Math.ceil(measured.lines.length * fontSize * lineHeight)
+  const { selrect, points } = computeShapeGeometry(obj.x as number, obj.y as number, width, height, (obj.rotation as number | undefined) ?? 0)
+  Object.assign(obj, { width, height, selrect, points })
+  return undefined
+}
+
+/** Regrows the texts whose patch changed their layout without giving a height; returns those it could not. */
+async function regrowPatchedTexts(
+  client: PenpotRpcClient,
+  edits: Array<{ patch: ShapePatch; obj: Record<string, unknown> }>,
+): Promise<Array<{ shapeId: string; reason: string }>> {
+  const notResized: Array<{ shapeId: string; reason: string }> = []
+  for (const { patch, obj } of edits) {
+    if (patch.height !== undefined || !TEXT_LAYOUT_FIELDS.some((field) => patch[field] !== undefined)) continue
+    const reason = await regrowText(client, obj)
+    if (reason) notResized.push({ shapeId: patch.shapeId, reason })
+  }
+  return notResized
 }
 
 function makeUpdateShapesInput(tokensPath: string) {
@@ -1304,7 +1828,11 @@ function makeUpdateShapes(defaultTokensPath: string): ToolDefinition<z.infer<Ret
       'sets or replaces the frame\'s auto-layout; "layoutItem" sets or replaces the shape\'s own placement ' +
       'within its parent auto-layout frame — both accept the same schema as penpot_add_shapes. Note: ' +
       'updating a group\'s x/y/width/height only adjusts the group\'s stored bounding box and does not move ' +
-      'its children — use penpot_align_shapes or penpot_distribute_shapes to move a group as a unit.',
+      'its children — use penpot_align_shapes or penpot_distribute_shapes to move a group as a unit. ' +
+      '"interactions" replaces the shape\'s prototype links (same fields as penpot_add_shapes; to add one, pass ' +
+      'the existing ones as penpot_get_shape returns them along with it) and "clearInteractions" removes them; a ' +
+      'link the viewer could not play — a destination that is not a top-level board of the page, say — fails the ' +
+      'call. "hideInViewer" (boards only) takes a board out of, or puts it back into, the viewer\'s list of screens.',
     inputSchema: makeUpdateShapesInput(defaultTokensPath),
     handler: async (client, { fileId, pageId, patches, tokensPath }) => {
       const tokens = await loadTokenFile(tokensPath)
@@ -1312,18 +1840,27 @@ function makeUpdateShapes(defaultTokensPath: string): ToolDefinition<z.infer<Ret
       const page = file.data.pagesIndex[pageId]
       if (!page) throw new Error(`penpot_update_shapes: page ${pageId} not found in file ${fileId}`)
 
+      const link = makeTokenLinker(file.data, tokens)
       const changes = patches.map((patch) => {
         const existing = page.objects[patch.shapeId] as ShapeNode | undefined
         if (!existing) {
           throw new Error(`penpot_update_shapes: shape ${patch.shapeId} not found on page ${pageId}`)
         }
-        return buildUpdateChange(pageId, patch, existing, tokens, 'penpot_update_shapes')
+        return buildUpdateChange(pageId, patch, existing, tokens, 'penpot_update_shapes', link, page.objects as Record<string, ShapeNode>)
       })
+      const notResized = await regrowPatchedTexts(client, patches.map((patch, i) => ({ patch, obj: changes[i]!.obj })))
 
       const result = await client.updateFile(fileId, file.revn, file.vern, changes)
-      return { shapeIds: changes.map((c) => c.id), revn: result.revn }
+      return { shapeIds: changes.map((c) => c.id), revn: result.revn, ...(notResized.length > 0 && { notResized }) }
     },
   }
+}
+
+/** Which flows and links `prototypeCleanupChanges` removed, for a tool's result; nothing when it removed none. */
+function prototypeCleanupSummary(cleanup: Change[]) {
+  const deletedFlowIds = cleanup.flatMap((change) => (change.type === 'set-flow' ? [change.id as string] : []))
+  const unlinkedShapeIds = cleanup.flatMap((change) => (change.type === 'add-obj' ? [change.id as string] : []))
+  return { ...(deletedFlowIds.length > 0 && { deletedFlowIds }), ...(unlinkedShapeIds.length > 0 && { unlinkedShapeIds }) }
 }
 
 const deleteShapesInput = z.object({
@@ -1337,7 +1874,9 @@ const deleteShapes: ToolDefinition<z.infer<typeof deleteShapesInput>> = {
   description:
     'Delete one or more existing shapes from a page in a Penpot file, by id. Deleting a frame or group also ' +
     "removes its children, matching Penpot's own delete behavior. This is the only way to remove a shape — " +
-    'there is no undo via this tool once the change is sent.',
+    'there is no undo via this tool once the change is sent. As in Penpot\'s editor, a prototype flow that ' +
+    'started on a deleted board is removed, and so is every interaction that led to one ("deletedFlowIds" and ' +
+    '"unlinkedShapeIds" in the result).',
   inputSchema: deleteShapesInput,
   handler: async (client, { fileId, pageId, shapeIds }) => {
     const file = await client.getFile(fileId)
@@ -1350,9 +1889,11 @@ const deleteShapes: ToolDefinition<z.infer<typeof deleteShapesInput>> = {
       }
     }
 
-    const changes = shapeIds.map((shapeId) => delObj(pageId, shapeId))
+    const objects = page.objects as Record<string, ShapeNode>
+    const cleanup = prototypeCleanupChanges(pageId, page, objects, withDescendants(objects, shapeIds))
+    const changes = [...shapeIds.map((shapeId) => delObj(pageId, shapeId)), ...cleanup]
     const result = await client.updateFile(fileId, file.revn, file.vern, changes)
-    return { deletedShapeIds: shapeIds, revn: result.revn }
+    return { deletedShapeIds: shapeIds, revn: result.revn, ...prototypeCleanupSummary(cleanup) }
   },
 }
 
@@ -1368,6 +1909,9 @@ const cloneShapesInput = z.object({
    * each clone alongside its source (same parent/frame). */
   parentId: z.string().optional(),
   frameId: z.string().optional(),
+  /** Another page of the same file to put the copies on. `pageId` stays the page the shapes are read
+   * from; `parentId`/`frameId`, when given, are then shapes of the target page. */
+  targetPageId: z.string().min(1).optional(),
 })
 
 const cloneShapes: ToolDefinition<z.infer<typeof cloneShapesInput>> = {
@@ -1378,29 +1922,87 @@ const cloneShapes: ToolDefinition<z.infer<typeof cloneShapesInput>> = {
     'instance; use penpot_add_component_instance instead if you want a copy linked back to a component\'s main ' +
     'instance via shape-ref. Optional dx/dy offset each clone from its source (default: no offset, stacked ' +
     'directly on top of the original); optional parentId/frameId reparent every cloned root onto a new parent ' +
-    'instead of staying alongside its source. If a cloned shape already carries component/variant tags (it is ' +
-    'itself a component\'s main instance or an existing instance), those tags are carried over unchanged.',
+    'instead of staying alongside its source. The clone of a copy of a component is another copy of it; a ' +
+    'shape picked out of a copy and cloned on its own is a plain shape. The ' +
+    'clone of a component\'s main, on its own or inside a cloned board, is a copy of that component too, never ' +
+    'a second main; a cloned board of variants is a plain board holding a copy of each. To add a variant use ' +
+    'penpot_add_variant: nothing can be cloned into a board of variants. ' +
+    'Prototype interactions are copied too: a link to a board cloned in the same call leads to that board\'s ' +
+    'clone, so clone linked boards together to get a linked copy. A link to a board outside the call still ' +
+    'leads to that board, and is listed under "externalLinks" in the result. ' +
+    'To copy onto another page of the same file, pass targetPageId: the copies keep their coordinates (plus ' +
+    'dx/dy) and go to the top level of that page, or under parentId, which is then a shape of that page. ' +
+    'Components are treated as on the same page. Links to boards that were not copied in the same ' +
+    'call are taken off the copies and listed under "droppedLinks"; flows are not copied (penpot_set_flow).',
   inputSchema: cloneShapesInput,
-  handler: async (client, { fileId, pageId, shapeIds, dx, dy, parentId, frameId }) => {
+  handler: async (client, { fileId, pageId, shapeIds, dx, dy, parentId, frameId, targetPageId = pageId }) => {
     const file = await client.getFile(fileId)
     const page = file.data.pagesIndex[pageId]
     if (!page) throw new Error(`penpot_clone_shapes: page ${pageId} not found in file ${fileId}`)
+    const targetPage = file.data.pagesIndex[targetPageId]
+    if (!targetPage) throw new Error(`penpot_clone_shapes: target page ${targetPageId} not found in file ${fileId}`)
+    const toOtherPage = targetPageId !== pageId
 
     for (const shapeId of shapeIds) {
       if (!page.objects[shapeId]) {
         throw new Error(`penpot_clone_shapes: shape ${shapeId} not found on page ${pageId}`)
       }
     }
-
     const objects = page.objects as Record<string, ShapeNode>
+    const targetObjects = targetPage.objects as Record<string, ShapeNode>
+    if (parentId && !targetObjects[parentId]) {
+      throw new Error(`penpot_clone_shapes: parent ${parentId} not found on page ${targetPageId}`)
+    }
+
+    // The shapes' own parent is not on another page: there the copies go to the top level.
+    const newParentId = parentId ?? (toOtherPage ? ROOT_FRAME_ID : undefined)
+    const newFrameId = frameId ?? (newParentId ? frameOf(targetObjects, newParentId) : undefined)
+    const landsUnder = (rootId: string) => newParentId ?? (objects[rootId]!.parentId as string)
+    for (const rootId of shapeIds) {
+      // A board of variants holds a component's mains and nothing else, and no clone is a main.
+      if (targetObjects[landsUnder(rootId)]?.isVariantContainer) {
+        throw new Error(
+          `penpot_clone_shapes: the clone of shape ${rootId} would land in ${landsUnder(rootId)}, a board that holds a component's variants and takes variants only. ` +
+            'Add a variant with penpot_add_variant, or pass parentId to put the clone elsewhere.',
+        )
+      }
+    }
+    const ids = new Map<string, string>()
     const changesPerRoot = shapeIds.map((rootId) =>
-      cloneShapesBuilder({ pageId, objects, rootId, parentId, frameId, dx, dy }),
+      cloneShapesBuilder({
+        pageId: targetPageId, objects, rootId, parentId: newParentId, frameId: newFrameId, dx, dy, ids,
+        into: placeInComponent(targetObjects, landsUnder(rootId)),
+      }),
     )
+    // A copy nested in another copy, cloned out of it, is linked to its own component's main from then on.
+    const files = new Map([[fileId, file]])
+    const loadFile = async (id: string) => files.get(id) ?? files.set(id, await client.getFile(id)).get(id)!
+    const sourceOf = new Map([...ids].map(([sourceId, cloneId]) => [cloneId, sourceId]))
+    for (const [index, rootId] of shapeIds.entries()) {
+      const levels = nestingLevelDelta(objects, objects[rootId]!, toOtherPage ? undefined : objects[landsUnder(rootId)])
+      if (levels === 0) continue
+      // The clones still linked as they were: the copies cloned as copies.
+      for (const { id, obj } of changesPerRoot[index]!) {
+        if (obj.shapeRef === undefined) continue
+        const linkedTo = await advanceShapeRef(loadFile, objects[sourceOf.get(id)!]!, { objects, fileId }, levels)
+        if (linkedTo) obj.shapeRef = linkedTo
+      }
+    }
     const changes = changesPerRoot.flat()
+    // A board put inside another shape is not one of the viewer's screens, as when Penpot's editor moves one there.
+    if (newParentId && newParentId !== ROOT_FRAME_ID) {
+      for (const [root] of changesPerRoot) if (root!.obj.type === 'frame') root!.obj.hideInViewer = true
+    }
+    const outsideLinks = remapClonedInteractions(changes, ids, toOtherPage)
 
     const result = await client.updateFile(fileId, file.revn, file.vern, changes)
     const clonedRootIds = changesPerRoot.map((rootChanges) => rootChanges[0]!.id)
-    return { clonedRootIds, shapeIds: changes.map((c) => c.id), revn: result.revn }
+    return {
+      clonedRootIds,
+      shapeIds: changes.map((c) => c.id),
+      revn: result.revn,
+      ...(outsideLinks.length > 0 && { [toOtherPage ? 'droppedLinks' : 'externalLinks']: outsideLinks }),
+    }
   },
 }
 
@@ -1421,13 +2023,12 @@ const reorderShapesInput = z.object({
  * and its parent in `objects`, so callers building up a batch can pass an in-memory map
  * reflecting earlier ops in the same call, not just what `get-file` originally returned.
  */
-function buildReorderChange(
-  pageId: string,
+function computeReorder(
   objects: Record<string, ShapeNode>,
   shapeId: string,
   action: ReorderAction,
   toolName: string,
-): { change: ReturnType<typeof addObj>; parentId: string; order: string[] } {
+): { parentId: string; order: string[] } {
   const shape = objects[shapeId]
   if (!shape) throw new Error(`${toolName}: shape ${shapeId} not found`)
 
@@ -1436,36 +2037,7 @@ function buildReorderChange(
   const parent = objects[parentId]
   if (!parent) throw new Error(`${toolName}: parent ${parentId} of shape ${shapeId} not found`)
 
-  const currentOrder = parent.shapes ?? []
-  const newOrder = reorderChildren(currentOrder, shapeId, action)
-
-  const parentOfParentId =
-    (parent.parentId as string | undefined) ?? (parent['parent-id'] as string | undefined) ?? ROOT_FRAME_ID
-  const parentFrameId =
-    (parent.frameId as string | undefined) ?? (parent['frame-id'] as string | undefined) ?? ROOT_FRAME_ID
-
-  // `parent` is camelCase (as returned by get-file); `add-obj` needs kebab-case keys on the object
-  // itself. Unlike penpot_update_shapes (which rebuilds the object from scratch via the `frame`
-  // builder), this only touches `shapes` — every other field is carried over from `parent` as-is, so
-  // camelCase fields that are actually required (not stale duplicates), like `transformInverse` and
-  // `hideFillOnExport`, must be renamed to their kebab-case form rather than just deleted: dropping
-  // `transform-inverse` entirely was tried and rejected live by Penpot's malli schema (`nil` where a
-  // matrix is required), unlike `parentId`/`frameId` which truly are redundant with `parent-id`/`frame-id`.
-  const merged: Record<string, unknown> = {
-    ...parent,
-    shapes: newOrder,
-    'parent-id': parentOfParentId,
-    'frame-id': parentFrameId,
-    'transform-inverse': parent.transformInverse ?? parent['transform-inverse'],
-    'hide-fill-on-export': parent.hideFillOnExport ?? parent['hide-fill-on-export'] ?? false,
-  }
-  delete merged.parentId
-  delete merged.frameId
-  delete merged.transformInverse
-  delete merged.hideFillOnExport
-  delete merged.growType
-
-  return { change: addObj(pageId, merged), parentId, order: newOrder }
+  return { parentId, order: reorderChildren(parent.shapes ?? [], shapeId, action) }
 }
 
 const reorderShapes: ToolDefinition<z.infer<typeof reorderShapesInput>> = {
@@ -1489,9 +2061,11 @@ const reorderShapes: ToolDefinition<z.infer<typeof reorderShapesInput>> = {
 
     const objects = page.objects as Record<string, ShapeNode>
     const reorderAction = { type: action, targetId } as ReorderAction
-    const { change, parentId, order } = buildReorderChange(pageId, objects, shapeId, reorderAction, 'penpot_reorder_shapes')
+    const { parentId, order } = computeReorder(objects, shapeId, reorderAction, 'penpot_reorder_shapes')
 
-    const result = await client.updateFile(fileId, file.revn, file.vern, [change])
+    const result = await client.updateFileTransit(fileId, file.revn, file.vern, [
+      reorderChildrenChange(pageId, parentId, order),
+    ])
     return { parentId, order, revn: result.revn }
   },
 }
@@ -1503,39 +2077,18 @@ const reorderShapes: ToolDefinition<z.infer<typeof reorderShapesInput>> = {
  * its pre-rotation frame.
  */
 function shapeBox(shape: ShapeNode): ShapeBox {
-  const selrect = shape.selrect as { x1?: number; y1?: number; x2?: number; y2?: number } | undefined
-  if (selrect?.x1 !== undefined && selrect.y1 !== undefined && selrect.x2 !== undefined && selrect.y2 !== undefined) {
-    return { id: shape.id, x1: selrect.x1, y1: selrect.y1, x2: selrect.x2, y2: selrect.y2 }
-  }
-  const x = shape.x as number
-  const y = shape.y as number
-  const width = shape.width as number
-  const height = shape.height as number
-  return { id: shape.id, x1: x, y1: y, x2: x + width, y2: y + height }
+  return { id: shape.id, ...shapeBounds(shape) }
 }
 
 /**
- * Turns a computed `(dx, dy)` translation into the same `add-obj` update change
- * `penpot_update_shapes` produces, by shifting the shape's OWN x/y by the delta (a pure
- * translation moves the shape and its selrect/points/transform together, which `buildUpdateChange`
- * recomputes from the new x/y). Reuses the well-tested update path rather than hand-editing
- * geometry, so rotated shapes and every carried-over attribute round-trip exactly as they do there.
+ * The change that moves one shape by (dx, dy), sent back otherwise exactly as `get-file` returned
+ * it. Not through `buildUpdateChange`: a move has nothing to rebuild, and rebuilding is lossy.
  */
-function buildTranslateChange(
-  pageId: string,
-  shapeId: string,
-  dx: number,
-  dy: number,
-  existing: ShapeNode,
-  tokens: TokenFile,
-  toolName: string,
-): ReturnType<typeof addObj> {
-  const patch: ShapePatch = {
-    shapeId,
-    x: (existing.x as number) + dx,
-    y: (existing.y as number) + dy,
-  }
-  return buildUpdateChange(pageId, patch, existing, tokens, toolName)
+function buildTranslateChange(pageId: string, existing: ShapeNode, dx: number, dy: number): ReturnType<typeof addObj> {
+  const moved = translateShape(existing, dx, dy)
+  // A position set by hand is no longer the token's.
+  unapplyTokens(moved, [...(dx !== 0 ? TOKENS_OVERRIDDEN_BY.x! : []), ...(dy !== 0 ? TOKENS_OVERRIDDEN_BY.y! : [])])
+  return restoreShapeAsAddObj(pageId, moved as ShapeNode)
 }
 
 /**
@@ -1550,18 +2103,59 @@ function expandTranslateChanges(
   pageId: string,
   deltas: ShapeDelta[],
   objects: Record<string, ShapeNode>,
-  tokens: TokenFile,
   toolName: string,
 ): ReturnType<typeof addObj>[] {
   const changes: ReturnType<typeof addObj>[] = []
   const collectSubtree = (id: string, dx: number, dy: number) => {
     const shape = objects[id]
     if (!shape) throw new Error(`${toolName}: shape ${id} not found`)
-    changes.push(buildTranslateChange(pageId, id, dx, dy, shape, tokens, toolName))
+    changes.push(buildTranslateChange(pageId, shape, dx, dy))
     for (const childId of shape.shapes ?? []) collectSubtree(childId, dx, dy)
   }
   for (const delta of deltas) collectSubtree(delta.id, delta.dx, delta.dy)
   return changes
+}
+
+const moveShapesInput = z.object({
+  fileId: z.string().min(1),
+  pageId: z.string().min(1),
+  shapeIds: z.array(z.string().min(1)).min(1),
+  /** Distance to move right (negative: left), in canvas units. */
+  dx: z.number().default(0),
+  /** Distance to move down (negative: up), in canvas units. */
+  dy: z.number().default(0),
+})
+
+const moveShapes: ToolDefinition<z.infer<typeof moveShapesInput>> = {
+  name: 'penpot_move_shapes',
+  description:
+    'Move one or more shapes by dx/dy, each together with everything inside it — a board, frame or group keeps ' +
+    'its contents in place relative to itself. Use this to move a container: setting x/y with penpot_update_shapes ' +
+    'moves only that one shape and leaves its children where they were. Naming both a container and one of its ' +
+    'descendants moves the descendant once, with the container.',
+  inputSchema: moveShapesInput,
+  handler: async (client, { fileId, pageId, shapeIds, dx, dy }) => {
+    const file = await client.getFile(fileId)
+    const page = file.data.pagesIndex[pageId]
+    if (!page) throw new Error(`penpot_move_shapes: page ${pageId} not found in file ${fileId}`)
+    const objects = page.objects as Record<string, ShapeNode>
+
+    const named = new Set(shapeIds)
+    const insideAnotherNamed = (id: string): boolean => {
+      for (let parentId = objects[id]?.parentId as string | undefined; parentId && parentId !== id; ) {
+        if (named.has(parentId)) return true
+        const next = objects[parentId]?.parentId as string | undefined
+        if (next === parentId) break
+        parentId = next
+      }
+      return false
+    }
+    const roots = [...named].filter((id) => !insideAnotherNamed(id))
+    const changes = expandTranslateChanges(pageId, roots.map((id) => ({ id, dx, dy })), objects, 'penpot_move_shapes')
+
+    const result = await client.updateFile(fileId, file.revn, file.vern, changes)
+    return { movedShapeIds: changes.map((c) => c.id), revn: result.revn }
+  },
 }
 
 function makeAlignShapesInput(tokensPath: string) {
@@ -1603,7 +2197,7 @@ function makeAlignShapes(defaultTokensPath: string): ToolDefinition<z.infer<Retu
       const deltas = computeAlignment(boxes, edge as AlignEdge)
       if (deltas.length === 0) return { movedShapeIds: [], revn: file.revn }
 
-      const changes = expandTranslateChanges(pageId, deltas, objects, tokens, 'penpot_align_shapes')
+      const changes = expandTranslateChanges(pageId, deltas, objects, 'penpot_align_shapes')
       const result = await client.updateFile(fileId, file.revn, file.vern, changes)
       return { movedShapeIds: deltas.map((d) => d.id), revn: result.revn }
     },
@@ -1650,7 +2244,7 @@ function makeDistributeShapes(
       const deltas = computeDistribution(boxes, axis as DistributeAxis)
       if (deltas.length === 0) return { movedShapeIds: [], revn: file.revn }
 
-      const changes = expandTranslateChanges(pageId, deltas, objects, tokens, 'penpot_distribute_shapes')
+      const changes = expandTranslateChanges(pageId, deltas, objects, 'penpot_distribute_shapes')
       const result = await client.updateFile(fileId, file.revn, file.vern, changes)
       return { movedShapeIds: deltas.map((d) => d.id), revn: result.revn }
     },
@@ -1727,12 +2321,21 @@ function makeBatch(defaultTokensPath: string): ToolDefinition<z.infer<ReturnType
       const objects = { ...(page.objects as Record<string, ShapeNode>) }
       const changes: Change[] = []
       const results: unknown[] = []
+      const link = makeTokenLinker(file.data, tokens)
+      const textEdits: Array<{ patch: ShapePatch; obj: Record<string, unknown> }> = []
+      // Text styles are looked up (possibly in a library file) before the ops run in order.
+      const created = await fillTextStyles(client, file, ops.flatMap((op: BatchOp) => (op.op === 'create' ? [op.shape] : [])))
+      // Parents whose child order a reorder op changed. Their final order goes out as Penpot's own
+      // `reorder-children`, which only travels as transit, in a second request after the rest.
+      const reorderedParents = new Set<string>()
+      const deleted = new Set<string>()
 
       ops.forEach((op: BatchOp, index) => {
         switch (op.op) {
           case 'create': {
-            const spec = op.shape.id ? op.shape : { ...op.shape, id: randomUUID() }
-            const obj = buildShapeObject(spec, tokens)
+            const shape = created.shift()!
+            const spec = { ...shape, id: shape.id ?? randomUUID(), frameId: shape.frameId ?? frameOf(objects, shape.parentId) }
+            const obj = buildShapeObject(spec, tokens, link, objects, 'penpot_batch')
             const change = addObj(pageId, obj)
             changes.push(change)
             objects[change.id] = obj as ShapeNode
@@ -1746,7 +2349,8 @@ function makeBatch(defaultTokensPath: string): ToolDefinition<z.infer<ReturnType
             if (!existing) {
               throw new Error(`penpot_batch: op ${index} (update): shape ${op.patch.shapeId} not found`)
             }
-            const change = buildUpdateChange(pageId, op.patch, existing, tokens, 'penpot_batch')
+            const change = buildUpdateChange(pageId, op.patch, existing, tokens, 'penpot_batch', link, objects)
+            textEdits.push({ patch: op.patch, obj: change.obj })
             changes.push(change)
             objects[change.id] = change.obj as ShapeNode
             results.push({ op: 'update', shapeId: change.id })
@@ -1757,6 +2361,7 @@ function makeBatch(defaultTokensPath: string): ToolDefinition<z.infer<ReturnType
               throw new Error(`penpot_batch: op ${index} (delete): shape ${op.shapeId} not found`)
             }
             changes.push(delObj(pageId, op.shapeId))
+            for (const id of withDescendants(objects, [op.shapeId])) deleted.add(id)
             const parentId =
               (objects[op.shapeId]!.parentId as string | undefined) ??
               (objects[op.shapeId]!['parent-id'] as string | undefined)
@@ -1771,17 +2376,33 @@ function makeBatch(defaultTokensPath: string): ToolDefinition<z.infer<ReturnType
               throw new Error(`penpot_batch: op ${index} (reorder): action "${op.action}" requires targetId`)
             }
             const reorderAction = { type: op.action, targetId: op.targetId } as ReorderAction
-            const { change, parentId, order } = buildReorderChange(pageId, objects, op.shapeId, reorderAction, 'penpot_batch')
-            changes.push(change)
-            objects[change.id] = change.obj as ShapeNode
+            const { parentId, order } = computeReorder(objects, op.shapeId, reorderAction, 'penpot_batch')
+            objects[parentId] = { ...objects[parentId]!, shapes: order }
+            reorderedParents.add(parentId)
             results.push({ op: 'reorder', shapeId: op.shapeId, parentId, order })
             break
           }
         }
       })
 
-      const result = await client.updateFile(fileId, file.revn, file.vern, changes)
-      return { results, revn: result.revn }
+      const notResized = await regrowPatchedTexts(client, textEdits)
+      // As penpot_delete_shapes does: no flow or link is left leading to a deleted board.
+      const cleanup = prototypeCleanupChanges(pageId, page, objects, deleted)
+      changes.push(...cleanup)
+
+      // One session id for both requests, so the second doesn't take the first for someone else's write.
+      const sessionId = randomUUID()
+      let revn = file.revn
+      if (changes.length > 0) {
+        revn = (await client.updateFile(fileId, file.revn, file.vern, changes, sessionId)).revn
+      }
+      const reorders = [...reorderedParents]
+        .filter((parentId) => objects[parentId])
+        .map((parentId) => reorderChildrenChange(pageId, parentId, objects[parentId]!.shapes ?? []))
+      if (reorders.length > 0) {
+        revn = (await client.updateFileTransit(fileId, file.revn, file.vern, reorders, sessionId)).revn
+      }
+      return { results, revn, ...(notResized.length > 0 && { notResized }), ...prototypeCleanupSummary(cleanup) }
     },
   }
 }
@@ -1852,6 +2473,7 @@ const restoreCheckpointTool: ToolDefinition<z.infer<typeof restoreCheckpointInpu
     const { fileId } = checkpoint
     const file = await client.getFile(fileId)
     const changes: Change[] = []
+    const rootOrders: ReturnType<typeof reorderChildrenChange>[] = []
     let totalRestored = 0
     let totalDeleted = 0
 
@@ -1866,8 +2488,13 @@ const restoreCheckpointTool: ToolDefinition<z.infer<typeof restoreCheckpointInpu
       // add-obj only needs the parent id to already exist as of when Penpot applies the
       // change, and the root frame (always present) satisfies that for any top-level shape.
       for (const shape of Object.values(snapshotObjects)) {
+        // Not the root frame: `add-obj` appends a shape to its parent's children, and the root
+        // is its own parent, so re-adding it makes it list itself. Its child order is restored below.
+        if (shape.id === ROOT_FRAME_ID) continue
         changes.push(restoreShapeAsAddObj(pageId, shape))
       }
+      const rootOrder = snapshotObjects[ROOT_FRAME_ID]?.shapes
+      if (rootOrder) rootOrders.push(reorderChildrenChange(pageId, ROOT_FRAME_ID, rootOrder))
       // Delete anything present now that the snapshot never had.
       for (const shapeId of Object.keys(currentObjects)) {
         if (!snapshotObjects[shapeId]) {
@@ -1880,7 +2507,11 @@ const restoreCheckpointTool: ToolDefinition<z.infer<typeof restoreCheckpointInpu
 
     if (changes.length === 0) return { checkpointId, restoredShapeCount: 0, deletedShapeCount: 0, revn: file.revn }
 
-    const result = await client.updateFile(fileId, file.revn, file.vern, changes)
+    const sessionId = randomUUID()
+    let result = await client.updateFile(fileId, file.revn, file.vern, changes, sessionId)
+    if (rootOrders.length > 0) {
+      result = await client.updateFileTransit(fileId, file.revn, file.vern, rootOrders, sessionId)
+    }
     return {
       checkpointId,
       restoredShapeCount: totalRestored,
@@ -2062,13 +2693,19 @@ function buildShapeTree(
 
   const childIds = shape.shapes ?? []
   if (childIds.length === 0 || (maxDepth !== undefined && depth >= maxDepth)) {
-    return { ...shape }
+    return withReadableInteractions(shape, objects)
   }
 
   return {
-    ...shape,
+    ...withReadableInteractions(shape, objects),
     shapes: childIds.map((childId) => buildShapeTree(childId, objects, depth + 1, maxDepth)),
   }
+}
+
+/** A copy of `shape` with its interactions as the tools take them (see `readInteractions`). */
+function withReadableInteractions(shape: ShapeNode, objects: Record<string, ShapeNode>): Record<string, unknown> {
+  const interactions = readInteractions(shape, objects)
+  return { ...shape, ...(interactions && { interactions }) }
 }
 
 const getShape: ToolDefinition<z.infer<typeof getShapeInput>> = {
@@ -2082,7 +2719,9 @@ const getShape: ToolDefinition<z.infer<typeof getShapeInput>> = {
     '"not-an-instance" (plain shape), "main-component-root" (the component\'s own main instance), ' +
     '"linked" (a placed copy linked to a component — also includes driftedFields listing any field names ' +
     'whose value on this instance differs from the main component\'s current definition), or ' +
-    '"detached" (componentId present but the component no longer exists in this file).',
+    '"detached" (componentId present but the component no longer exists in this file). ' +
+    'A shape\'s prototype "interactions" come back in the form penpot_update_shapes takes them (the destination ' +
+    'board as "destinationId", with its name as "destinationName").',
   inputSchema: getShapeInput,
   handler: async (client, { fileId, pageId, shapeId, includeDescendants, maxDepth }) => {
     const file = await client.getFile(fileId)
@@ -2095,7 +2734,7 @@ const getShape: ToolDefinition<z.infer<typeof getShapeInput>> = {
     const objects = page.objects as Record<string, ShapeNode>
     const shapeResult = includeDescendants
       ? buildShapeTree(shapeId, objects, 0, maxDepth)
-      : { ...objects[shapeId] }
+      : withReadableInteractions(objects[shapeId]!, objects)
 
     const componentInfo = computeComponentInfo(
       objects[shapeId]!,
@@ -2123,6 +2762,8 @@ const findShapesInput = z.object({
   isComponentInstance: z.boolean().optional(),
   /** Only shapes at the top level of the page (no parent other than the root frame) when true. */
   isRoot: z.boolean().optional(),
+  /** Only shapes that carry prototype interactions when true, or that carry none when false. */
+  hasInteractions: z.boolean().optional(),
   /** Caps the number of matches returned. Omit for unlimited. */
   limit: z.number().int().positive().optional(),
 })
@@ -2142,12 +2783,14 @@ const findShapes: ToolDefinition<z.infer<typeof findShapesInput>> = {
     'Search a page for shapes matching one or more predicates, instead of walking the tree returned by ' +
     'penpot_get_file_snapshot by hand. Combine "type", "name" (exact match), "nameContains" (case-insensitive ' +
     'substring), "textContains" (case-insensitive substring against text shapes\' rendered characters), ' +
-    '"isComponentInstance", and/or "isRoot" — all given filters must match (AND). Omit every filter to list ' +
-    'every shape on the page. Returns each match\'s id, type, name, position/size, and component link state ' +
+    '"isComponentInstance", "isRoot", and/or "hasInteractions" — all given filters must match (AND). Omit every ' +
+    'filter to list every shape on the page. { hasInteractions: true } lists a page\'s whole prototype wiring: ' +
+    'each match that has prototype interactions returns them as "interactions", in the form penpot_update_shapes ' +
+    'takes them, with "boardId" naming the board the shape is on. Returns each match\'s id, type, name, position/size, and component link state ' +
     '("linkState": "not-an-instance" | "linked" | "detached" | "main-component-root"), without descendants ' +
     '(use penpot_get_shape on a match\'s id for its full subtree including detailed componentInfo with driftedFields).',
   inputSchema: findShapesInput,
-  handler: async (client, { fileId, pageId, type, name, nameContains, textContains, isComponentInstance, isRoot, limit }) => {
+  handler: async (client, { fileId, pageId, type, name, nameContains, textContains, isComponentInstance, isRoot, hasInteractions, limit }) => {
     const file = await client.getFile(fileId)
     const page = file.data.pagesIndex[pageId]
     if (!page) throw new Error(`penpot_find_shapes: page ${pageId} not found in file ${fileId}`)
@@ -2177,6 +2820,7 @@ const findShapes: ToolDefinition<z.infer<typeof findShapesInput>> = {
         const shapeIsRoot = shape.id !== ROOT_FRAME_ID && parentId === ROOT_FRAME_ID
         if (shapeIsRoot !== isRoot) continue
       }
+      if (hasInteractions !== undefined && (readInteractions(shape, objects) !== undefined) !== hasInteractions) continue
       matches.push(shape)
       if (limit !== undefined && matches.length >= limit) break
     }
@@ -2184,6 +2828,7 @@ const findShapes: ToolDefinition<z.infer<typeof findShapesInput>> = {
     return {
       shapes: matches.map((shape) => {
         const info = computeComponentInfo(shape, fileId, components, pagesIndex)
+        const interactions = readInteractions(shape, objects)
         return {
           id: shape.id,
           type: shape.type,
@@ -2195,6 +2840,7 @@ const findShapes: ToolDefinition<z.infer<typeof findShapesInput>> = {
           linkState: info.linkState,
           ...(info.componentId !== undefined ? { componentId: info.componentId } : {}),
           ...(info.driftedFields !== undefined ? { driftedFields: info.driftedFields } : {}),
+          ...(interactions && { interactions, boardId: shape.type === 'frame' ? shape.id : shape.frameId }),
         }
       }),
       count: matches.length,
@@ -2249,64 +2895,31 @@ const replaceText: ToolDefinition<z.infer<typeof replaceTextInput>> = {
     const objects = page.objects as Record<string, ShapeNode>
     const changes: ReturnType<typeof addObj>[] = []
     const replacedShapes: Array<{ shapeId: string; name: string; occurrences: number }> = []
+    const notResized: Array<{ shapeId: string; reason: string }> = []
 
+    const pattern = makeSearchRegex(search, caseSensitive)
     for (const existing of Object.values(objects)) {
-      if (existing.type !== 'text') continue
+      if (existing.type !== 'text' || !existing.content) continue
 
-      const current = extractEditableFields(existing)
-      if (!current.paragraphs || current.paragraphs.length === 0) continue
-
-      // Replace within every text run; count total occurrences.
+      // Rewrite the runs in place and send the rest of the shape back as it came, so the text
+      // keeps its style links, font ids and everything else the builders don't model.
       let totalCount = 0
-      const modifiedParagraphs: TextParagraph[] = current.paragraphs.map((para) => ({
-        ...para,
-        ranges: para.ranges.map((range) => {
-          const hits = range.text.match(makeSearchRegex(search, caseSensitive))?.length ?? 0
-          totalCount += hits
-          if (hits === 0) return range
-          return { ...range, text: range.text.replace(makeSearchRegex(search, caseSensitive), replacement) }
-        }),
-      }))
+      const content = mapTextNodes(existing.content as TextContentNode, (node) => {
+        if (typeof node.text !== 'string') return node
+        const hits = node.text.match(pattern)?.length ?? 0
+        totalCount += hits
+        return hits === 0 ? node : { ...node, text: node.text.replace(pattern, replacement) }
+      })
 
       if (totalCount === 0) continue
 
-      const parentId = (existing.parentId as string | undefined) ?? (existing['parent-id'] as string)
-      const frameId = (existing.frameId as string | undefined) ?? (existing['frame-id'] as string)
-
-      const obj = text({
-        id: existing.id as string,
-        name: current.name,
-        x: current.x,
-        y: current.y,
-        width: current.width,
-        height: current.height,
-        rotation: current.rotation,
-        parentId,
-        frameId,
-        opacity: current.opacity,
-        hidden: current.hidden,
-        blocked: current.blocked,
-        blendMode: current.blendMode,
-        constraintsH: current.constraintsH as 'left' | 'right' | 'leftright' | 'center' | 'scale' | undefined,
-        constraintsV: current.constraintsV as 'top' | 'bottom' | 'topbottom' | 'center' | 'scale' | undefined,
-        paragraphs: modifiedParagraphs,
-        growType: current.growType as 'auto-width' | 'auto-height' | 'fixed' | undefined,
-        verticalAlign: current.verticalAlign as 'top' | 'center' | 'bottom' | undefined,
-        shadows: current.shadows,
-      })
-
-      // Preserve camelCase attributes from get-file that this builder doesn't know about
-      // (component/variant tags, layout-item attrs, etc.) by merging existing on top then
-      // overlaying the freshly built kebab-case keys — same pattern as buildUpdateChange.
-      const merged: Record<string, unknown> = { ...existing, ...obj }
-      delete merged.parentId
-      delete merged.frameId
-      delete merged.transformInverse
-      delete merged.hideFillOnExport
-      delete merged.growType
-
-      changes.push(addObj(pageId, merged))
-      replacedShapes.push({ shapeId: existing.id as string, name: current.name, occurrences: totalCount })
+      // positionData caches the old glyphs; without it Penpot lays the new text out.
+      const change = restoreShapeAsAddObj(pageId, { ...existing, content, positionData: undefined })
+      // The new words may need more or less room than the old ones.
+      const reason = await regrowText(client, change.obj)
+      if (reason) notResized.push({ shapeId: existing.id as string, reason })
+      changes.push(change)
+      replacedShapes.push({ shapeId: existing.id as string, name: existing.name as string, occurrences: totalCount })
 
       if (limit !== undefined && replacedShapes.length >= limit) break
     }
@@ -2317,7 +2930,13 @@ const replaceText: ToolDefinition<z.infer<typeof replaceTextInput>> = {
 
     const result = await client.updateFile(fileId, file.revn, file.vern, changes)
     const totalOccurrences = replacedShapes.reduce((sum, s) => sum + s.occurrences, 0)
-    return { replacedShapes, totalReplacedShapes: replacedShapes.length, totalOccurrences, revn: result.revn }
+    return {
+      replacedShapes,
+      totalReplacedShapes: replacedShapes.length,
+      totalOccurrences,
+      revn: result.revn,
+      ...(notResized.length > 0 && { notResized }),
+    }
   },
 }
 
@@ -2507,7 +3126,7 @@ function makeCreateComponent(
       }
       const rootId = rootCandidate.id!
 
-      const objs = specsWithIds.map((spec) => buildShapeObject(spec, tokens))
+      const objs = withFrames(specsWithIds, file.data.pagesIndex[pageId]?.objects).map((spec) => buildShapeObject(spec, tokens, undefined, file.data.pagesIndex[pageId]?.objects, 'penpot_create_component'))
       for (const obj of objs) {
         if (obj.id === rootId) Object.assign(obj, componentRootAttrs(randomUUID(), fileId))
       }
@@ -2606,7 +3225,7 @@ function makeCreateVariantGroup(
         )
 
         const componentId = randomUUID()
-        const objs = specsForContainer.map((spec) => buildShapeObject(spec, tokens))
+        const objs = withFrames(specsForContainer, file.data.pagesIndex[pageId]?.objects).map((spec) => buildShapeObject(spec, tokens, undefined, file.data.pagesIndex[pageId]?.objects, 'penpot_create_variant_group'))
         for (const obj of objs) {
           if (obj.id === rootId) {
             Object.assign(obj, componentRootAttrs(componentId, fileId, { variantId, name: variant.name }))
@@ -2717,7 +3336,7 @@ function makeAddVariant(defaultTokensPath: string): ToolDefinition<z.infer<Retur
       )
 
       const componentId = randomUUID()
-      const newObjs = specsForContainer.map((spec) => buildShapeObject(spec, tokens))
+      const newObjs = withFrames(specsForContainer, file.data.pagesIndex[pageId]?.objects).map((spec) => buildShapeObject(spec, tokens, undefined, file.data.pagesIndex[pageId]?.objects, 'penpot_add_variant'))
       for (const obj of newObjs) {
         if (obj.id === rootId) {
           Object.assign(obj, componentRootAttrs(componentId, fileId, { variantId, name: variant.name }))
@@ -2844,7 +3463,8 @@ function makeAddComponentInstanceInput() {
     x: z.number(),
     y: z.number(),
     parentId: z.string().default(ROOT_FRAME_ID),
-    frameId: z.string().default(ROOT_FRAME_ID),
+    /** Omit it: it follows from `parentId` (the parent if that is a board, otherwise the parent's board). */
+    frameId: z.string().optional(),
     /**
      * When the component belongs to a connected shared-library file (not the current file),
      * supply that library file's id here. Obtain it from penpot_list_components with
@@ -2868,7 +3488,8 @@ function makeAddComponentInstance(): ToolDefinition<z.infer<ReturnType<typeof ma
     description:
       'Place a copy (instance) of an existing component at a new position on a page. ' +
       'Clones the component\'s full main-instance shape tree with fresh ids, linked back to the main ' +
-      'via shape-ref so Penpot recognizes it as a component copy. ' +
+      'via shape-ref so Penpot recognizes it as a component copy. Placed inside another component (parentId ' +
+      'in its main or in a copy of it) it is a nested copy of that component. ' +
       'For components from a connected shared-library file, pass the library file\'s id as libraryFileId ' +
       '(returned by penpot_list_components with includeLibraries: true).',
     inputSchema: makeAddComponentInstanceInput(),
@@ -2910,9 +3531,10 @@ function makeAddComponentInstance(): ToolDefinition<z.infer<ReturnType<typeof ma
         componentId,
         componentFileId: effectiveLibraryFileId,
         parentId,
-        frameId,
+        frameId: frameId ?? frameOf((file.data.pagesIndex[pageId]?.objects ?? {}) as Record<string, Record<string, unknown>>, parentId),
         dx,
         dy,
+        nested: placeInComponent((file.data.pagesIndex[pageId]?.objects ?? {}) as Record<string, Record<string, unknown>>, parentId).inComponent,
       })
 
       const result = await client.updateFile(fileId, file.revn, file.vern, changes)
@@ -2921,61 +3543,6 @@ function makeAddComponentInstance(): ToolDefinition<z.infer<ReturnType<typeof ma
       return { instanceRootId: instanceRoot.id, shapeIds: changes.map((c) => c.id), revn: result.revn }
     },
   }
-}
-
-/**
- * Builds an `add-obj` change that reparents an existing shape by updating its `parent-id`
- * while carrying forward all other fields verbatim — the same `restoreShapeAsAddObj` pattern
- * used for checkpoint restore and group/ungroup reparenting.
- */
-function buildReparentChange(
-  pageId: string,
-  child: ShapeNode,
-  newParentId: string,
-  newFrameId: string,
-): ReturnType<typeof addObj> {
-  const merged: Record<string, unknown> = {
-    ...child,
-    'parent-id': newParentId,
-    'frame-id': newFrameId,
-    'transform-inverse': child.transformInverse ?? child['transform-inverse'],
-    'hide-fill-on-export': child.hideFillOnExport ?? child['hide-fill-on-export'] ?? false,
-  }
-  delete merged.parentId
-  delete merged.frameId
-  delete merged.transformInverse
-  delete merged.hideFillOnExport
-  delete merged.growType
-  return addObj(pageId, merged)
-}
-
-/**
- * Builds an `add-obj` change that updates a parent shape's `shapes` array, carrying forward
- * all other fields — the same pattern used by `buildReorderChange`.
- */
-function buildUpdateParentShapesChange(
-  pageId: string,
-  parent: ShapeNode,
-  newShapes: string[],
-): ReturnType<typeof addObj> {
-  const parentOfParentId =
-    (parent.parentId as string | undefined) ?? (parent['parent-id'] as string | undefined) ?? ROOT_FRAME_ID
-  const parentFrameId =
-    (parent.frameId as string | undefined) ?? (parent['frame-id'] as string | undefined) ?? ROOT_FRAME_ID
-  const merged: Record<string, unknown> = {
-    ...parent,
-    shapes: newShapes,
-    'parent-id': parentOfParentId,
-    'frame-id': parentFrameId,
-    'transform-inverse': parent.transformInverse ?? parent['transform-inverse'],
-    'hide-fill-on-export': parent.hideFillOnExport ?? parent['hide-fill-on-export'] ?? false,
-  }
-  delete merged.parentId
-  delete merged.frameId
-  delete merged.transformInverse
-  delete merged.hideFillOnExport
-  delete merged.growType
-  return addObj(pageId, merged)
 }
 
 const groupShapesInput = z.object({
@@ -3029,23 +3596,7 @@ const groupShapes: ToolDefinition<z.infer<typeof groupShapesInput>> = {
     if (!parent) throw new Error(`penpot_group_shapes: parent ${sharedParentId} not found`)
 
     // Compute the union bounding box of all selected shapes from their selrects.
-    const boxes = shapeIds.map((id) => {
-      const shape = objects[id]!
-      const selrect = shape.selrect as { x1?: number; y1?: number; x2?: number; y2?: number } | undefined
-      if (
-        selrect?.x1 !== undefined &&
-        selrect.y1 !== undefined &&
-        selrect.x2 !== undefined &&
-        selrect.y2 !== undefined
-      ) {
-        return { x1: selrect.x1, y1: selrect.y1, x2: selrect.x2, y2: selrect.y2 }
-      }
-      const x = shape.x as number
-      const y = shape.y as number
-      const w = shape.width as number
-      const h = shape.height as number
-      return { x1: x, y1: y, x2: x + w, y2: y + h }
-    })
+    const boxes = shapeIds.map((id) => shapeBounds(objects[id]!))
     const gx1 = Math.min(...boxes.map((b) => b.x1))
     const gy1 = Math.min(...boxes.map((b) => b.y1))
     const gx2 = Math.max(...boxes.map((b) => b.x2))
@@ -3067,25 +3618,19 @@ const groupShapes: ToolDefinition<z.infer<typeof groupShapesInput>> = {
       height: gy2 - gy1,
       parentId: sharedParentId,
       frameId: sharedFrameId,
-      shapes: childrenInZOrder,
+      shapes: [],
     })
 
     // Insert the group at the position of the lowest-indexed selected shape in the parent.
     const firstChildIndex = Math.min(
       ...shapeIds.map((id) => parentShapes.indexOf(id)).filter((i) => i !== -1),
     )
-    const newParentShapes = parentShapes.filter((id) => !shapeIds.includes(id))
-    newParentShapes.splice(firstChildIndex, 0, groupId)
-
-    const changes: Change[] = [
-      addObj(pageId, groupObj),
-      ...childrenInZOrder.map((childId) =>
-        buildReparentChange(pageId, objects[childId]!, groupId, sharedFrameId),
-      ),
-      buildUpdateParentShapesChange(pageId, parent, newParentShapes),
-    ]
-
-    const result = await client.updateFile(fileId, file.revn, file.vern, changes)
+    // The empty group goes in where the lowest selected shape sits, then Penpot's own move takes
+    // the shapes out of the parent and into it.
+    const result = await client.updateFileTransit(fileId, file.revn, file.vern, [
+      addObjTransit(pageId, groupObj, firstChildIndex),
+      movObjects(pageId, groupId, childrenInZOrder, 0),
+    ])
     return { groupId, childIds: childrenInZOrder, parentId: sharedParentId, revn: result.revn }
   },
 }
@@ -3126,26 +3671,13 @@ const ungroupShapes: ToolDefinition<z.infer<typeof ungroupShapesInput>> = {
 
     const childIds = groupShape.shapes ?? []
 
-    // Replace the group id in the parent's shapes list with the group's children (preserving their z-order).
-    const parentShapes = parent.shapes ?? []
-    const groupIndex = parentShapes.indexOf(groupId)
-    const newParentShapes = [
-      ...parentShapes.slice(0, groupIndex),
-      ...childIds,
-      ...parentShapes.slice(groupIndex + 1),
-    ]
-
-    const changes: Change[] = [
-      ...childIds.map((childId) => {
-        const child = objects[childId] as ShapeNode | undefined
-        if (!child) throw new Error(`penpot_ungroup_shapes: child ${childId} not found on page`)
-        return buildReparentChange(pageId, child, newParentId, newFrameId)
-      }),
-      buildUpdateParentShapesChange(pageId, parent, newParentShapes),
-      delObj(pageId, groupId),
-    ]
-
-    const result = await client.updateFile(fileId, file.revn, file.vern, changes)
+    // Move the children out to where the group sits before deleting it: `del-obj` takes a
+    // shape's children with it.
+    const groupIndex = (parent.shapes ?? []).indexOf(groupId)
+    const result = await client.updateFileTransit(fileId, file.revn, file.vern, [
+      movObjects(pageId, newParentId, childIds, Math.max(groupIndex, 0)),
+      delObjTransit(pageId, groupId),
+    ])
     return { ungroupedShapeIds: childIds, parentId: newParentId, revn: result.revn }
   },
 }
@@ -3163,6 +3695,7 @@ export function contentTools(defaultTokensPath: string) {
     groupShapes,
     ungroupShapes,
     reorderShapes,
+    moveShapes,
     makeAlignShapes(defaultTokensPath),
     makeDistributeShapes(defaultTokensPath),
     makeBatch(defaultTokensPath),
@@ -3180,5 +3713,6 @@ export function contentTools(defaultTokensPath: string) {
     makeCreateVariantGroup(defaultTokensPath),
     makeAddVariant(defaultTokensPath),
     listComponents,
+    listTextStyles,
   ]
 }

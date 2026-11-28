@@ -10,6 +10,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { contentTools } from '../../src/tools/content.js'
 import { ROOT_FRAME_ID } from '../../src/shape-builders.js'
 import type { PenpotRpcClient } from '../../src/rpc-client.js'
+import { TransitKeyword, TransitUuid } from '../../src/transit.js'
 import type { ZodType } from 'zod'
 
 // ── helpers ─────────────────────────────────────────────────────────────────
@@ -92,166 +93,70 @@ function makeClient(pageId: string, objects: Record<string, Record<string, unkno
       },
     }),
     updateFile: vi.fn().mockResolvedValue({ revn: 1 }),
+    updateFileTransit: vi.fn().mockResolvedValue({ revn: 1 }),
   } as unknown as PenpotRpcClient
 }
 
 // ── penpot_group_shapes ──────────────────────────────────────────────────────
 
+/**
+ * The changes a tool sent through `updateFileTransit`, with transit keywords and UUIDs unwrapped
+ * to their plain names/values so they can be compared as ordinary objects.
+ */
+function sentTransitChanges(client: PenpotRpcClient): Array<Record<string, any>> {
+  const unwrap = (value: unknown): unknown => {
+    if (value instanceof TransitKeyword) return value.name
+    if (value instanceof TransitUuid) return value.value
+    if (Array.isArray(value)) return value.map(unwrap)
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, unwrap(v)]))
+    return value
+  }
+  const calls = (client.updateFileTransit as ReturnType<typeof vi.fn>).mock.calls
+  expect(calls).toHaveLength(1)
+  // Group and ungroup are Penpot's own structural changes; none of it goes out as JSON.
+  expect(client.updateFile).not.toHaveBeenCalled()
+  return unwrap(calls[0]![3]) as Array<Record<string, any>>
+}
+
 describe('penpot_group_shapes', () => {
   const tool = getTool('penpot_group_shapes')
-  const PAGE = 'page1'
 
-  it('creates a group wrapping two shapes with the correct bounding box', async () => {
-    // shape-a: (10,10) 100×50  → selrect x1=10 y1=10 x2=110 y2=60
-    // shape-b: (20,20)  80×40  → selrect x1=20 y1=20 x2=100 y2=60
-    // Union bounding box: x1=10, y1=10, x2=110, y2=60 → w=100, h=50
-    const shapeA = makeShape('shape-a', 'rect', 10, 10, 100, 50, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const shapeB = makeShape('shape-b', 'rect', 20, 20, 80, 40, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const rootFrame = makeRootFrame(['shape-a', 'shape-b', 'shape-c'])
-    const shapeC = makeShape('shape-c', 'rect', 200, 200, 50, 50, ROOT_FRAME_ID, ROOT_FRAME_ID)
-
+  it('adds an empty group where the lowest selected shape sits, then moves the shapes into it', async () => {
+    // shape-b: (20,20) 80×40 and shape-c: (200,200) 50×50 → union (20,20)–(250,250)
     const objects = {
-      [ROOT_FRAME_ID]: rootFrame,
-      'shape-a': shapeA,
-      'shape-b': shapeB,
-      'shape-c': shapeC,
+      [ROOT_FRAME_ID]: makeRootFrame(['shape-a', 'shape-b', 'shape-c']),
+      'shape-a': makeShape('shape-a', 'rect', 10, 10, 100, 50, ROOT_FRAME_ID, ROOT_FRAME_ID),
+      'shape-b': makeShape('shape-b', 'rect', 20, 20, 80, 40, ROOT_FRAME_ID, ROOT_FRAME_ID),
+      'shape-c': makeShape('shape-c', 'rect', 200, 200, 50, 50, ROOT_FRAME_ID, ROOT_FRAME_ID),
     }
-
     const client = makeClient(PAGE, objects)
+    // Selected top-first: the children must still go in bottom-to-top, as the parent has them.
     const result = await tool.handler(client, {
       fileId: 'file1',
       pageId: PAGE,
-      shapeIds: ['shape-a', 'shape-b'],
+      shapeIds: ['shape-c', 'shape-b'],
       name: 'MyGroup',
       groupId: 'group-1',
     })
 
-    expect(result).toMatchObject({ groupId: 'group-1', parentId: ROOT_FRAME_ID, revn: 1 })
-    expect((result as { childIds: string[] }).childIds).toEqual(['shape-a', 'shape-b'])
-
-    // Check updateFile was called with the right changes
-    expect(client.updateFile).toHaveBeenCalledOnce()
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-
-    // 1st change: add-obj for the group itself
-    const groupChange = changes[0]
-    expect(groupChange.type).toBe('add-obj')
-    expect(groupChange.id).toBe('group-1')
-    expect(groupChange.obj.type).toBe('group')
-    expect(groupChange.obj.name).toBe('MyGroup')
-    expect(groupChange.obj.x).toBeCloseTo(10)
-    expect(groupChange.obj.y).toBeCloseTo(10)
-    expect(groupChange.obj.width).toBeCloseTo(100)
-    expect(groupChange.obj.height).toBeCloseTo(50)
-    expect(groupChange.obj.shapes).toEqual(['shape-a', 'shape-b'])
-    expect(groupChange.obj['parent-id']).toBe(ROOT_FRAME_ID)
-    expect(groupChange.obj['frame-id']).toBe(ROOT_FRAME_ID)
-
-    // 2nd change: reparent shape-a to the group
-    const reparentA = changes[1]
-    expect(reparentA.type).toBe('add-obj')
-    expect(reparentA.id).toBe('shape-a')
-    expect(reparentA.obj['parent-id']).toBe('group-1')
-    // No stale camelCase duplicates
-    expect(reparentA.obj.parentId).toBeUndefined()
-    expect(reparentA.obj.transformInverse).toBeUndefined()
-
-    // 3rd change: reparent shape-b to the group
-    const reparentB = changes[2]
-    expect(reparentB.type).toBe('add-obj')
-    expect(reparentB.id).toBe('shape-b')
-    expect(reparentB.obj['parent-id']).toBe('group-1')
-
-    // 4th change: update the root frame's shapes list
-    const parentUpdate = changes[3]
-    expect(parentUpdate.type).toBe('add-obj')
-    expect(parentUpdate.id).toBe(ROOT_FRAME_ID)
-    // group-1 at index 0 (where shape-a was), shape-c remains
-    expect(parentUpdate.obj.shapes).toEqual(['group-1', 'shape-c'])
-  })
-
-  it('preserves existing z-order of children within the group', async () => {
-    // Parent has shapes in order: [c, a, b]. Grouping [a, b] → group gets [a, b] (their parent order).
-    const shapeA = makeShape('shape-a', 'rect', 10, 10, 100, 50, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const shapeB = makeShape('shape-b', 'rect', 20, 20, 80, 40, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const shapeC = makeShape('shape-c', 'rect', 5, 5, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const rootFrame = makeRootFrame(['shape-c', 'shape-a', 'shape-b'])
-
-    const objects = { [ROOT_FRAME_ID]: rootFrame, 'shape-a': shapeA, 'shape-b': shapeB, 'shape-c': shapeC }
-    const client = makeClient(PAGE, objects)
-
-    await tool.handler(client, {
-      fileId: 'file1',
-      pageId: PAGE,
-      shapeIds: ['shape-a', 'shape-b'],
-      name: 'Group',
-      groupId: 'grp',
-    })
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-    const groupChange = changes[0]
-    // Children in the group follow parent's order (c, a, b) filtered to [a, b]
-    expect(groupChange.obj.shapes).toEqual(['shape-a', 'shape-b'])
-
-    const parentUpdate = changes[changes.length - 1]
-    // Group inserted at index 1 (where shape-a was in [c, a, b]); shape-b removed → ['shape-c', 'grp']
-    expect(parentUpdate.obj.shapes).toEqual(['shape-c', 'grp'])
-  })
-
-  it('inserts the group at the z-position of the first (lowest-index) selected shape', async () => {
-    // Parent: [x, a, y, b, z]. Grouping [b, a] → group at index 1 (shape-a's position).
-    const shapes: Record<string, Record<string, unknown>> = {}
-    for (const id of ['shape-x', 'shape-a', 'shape-y', 'shape-b', 'shape-z']) {
-      shapes[id] = makeShape(id, 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    }
-    shapes[ROOT_FRAME_ID] = makeRootFrame(['shape-x', 'shape-a', 'shape-y', 'shape-b', 'shape-z'])
-
-    const client = makeClient(PAGE, shapes)
-    await tool.handler(client, {
-      fileId: 'file1',
-      pageId: PAGE,
-      shapeIds: ['shape-b', 'shape-a'],
-      name: 'G',
-      groupId: 'grp',
-    })
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-    const parentUpdate = changes[changes.length - 1]
-    // shape-a is at index 1 in original list — that's where the group goes.
-    expect(parentUpdate.obj.shapes).toEqual(['shape-x', 'grp', 'shape-y', 'shape-z'])
-  })
-
-  it('computes bounding box from selrect when available', async () => {
-    // shape-a rotated: its selrect is 40×80 starting at (5, 5)
-    const shapeA: Record<string, unknown> = {
-      ...makeShape('shape-a', 'rect', 20, 20, 40, 80, ROOT_FRAME_ID, ROOT_FRAME_ID),
-      selrect: { x: 5, y: 5, width: 40, height: 80, x1: 5, y1: 5, x2: 45, y2: 85 },
-    }
-    const shapeB = makeShape('shape-b', 'rect', 50, 10, 30, 20, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const root = makeRootFrame(['shape-a', 'shape-b'])
-    const objects = { [ROOT_FRAME_ID]: root, 'shape-a': shapeA, 'shape-b': shapeB }
-
-    const client = makeClient(PAGE, objects)
-    await tool.handler(client, { fileId: 'file1', pageId: PAGE, shapeIds: ['shape-a', 'shape-b'], name: 'G', groupId: 'grp' })
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-    const groupChange = changes[0]
-    // Union: x1=min(5,50)=5, y1=min(5,10)=5, x2=max(45,80)=80, y2=max(85,30)=85 → w=75, h=80
-    expect(groupChange.obj.x).toBeCloseTo(5)
-    expect(groupChange.obj.y).toBeCloseTo(5)
-    expect(groupChange.obj.width).toBeCloseTo(75)
-    expect(groupChange.obj.height).toBeCloseTo(80)
+    expect(result).toMatchObject({ groupId: 'group-1', parentId: ROOT_FRAME_ID, childIds: ['shape-b', 'shape-c'], revn: 1 })
+    const [addGroup, move] = sentTransitChanges(client)
+    expect(addGroup).toMatchObject({ type: 'add-obj', id: 'group-1', 'parent-id': ROOT_FRAME_ID, index: 1 })
+    expect(addGroup!.obj).toMatchObject({ type: 'group', name: 'MyGroup', x: 20, y: 20, width: 230, height: 230, shapes: [] })
+    expect(move).toEqual({ type: 'mov-objects', 'page-id': PAGE, 'parent-id': 'group-1', shapes: ['shape-b', 'shape-c'], index: 0 })
   })
 
   it('generates a random UUID for groupId when not supplied', async () => {
-    const shapeA = makeShape('shape-a', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const root = makeRootFrame(['shape-a'])
-    const client = makeClient(PAGE, { [ROOT_FRAME_ID]: root, 'shape-a': shapeA })
-
-    const result = await tool.handler(client, { fileId: 'file1', pageId: PAGE, shapeIds: ['shape-a'], name: 'G' })
-    const { groupId } = result as { groupId: string }
-    expect(groupId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+    const objects = {
+      [ROOT_FRAME_ID]: makeRootFrame(['shape-a']),
+      'shape-a': makeShape('shape-a', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID),
+    }
+    const client = makeClient(PAGE, objects)
+    const result = (await tool.handler(client, { fileId: 'file1', pageId: PAGE, shapeIds: ['shape-a'], name: 'G' })) as { groupId: string }
+    expect(result.groupId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(sentTransitChanges(client)[1]!['parent-id']).toBe(result.groupId)
   })
+  const PAGE = 'page1'
 
   it('throws if a shape is not found on the page', async () => {
     const shapeA = makeShape('shape-a', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
@@ -289,68 +194,27 @@ describe('penpot_group_shapes', () => {
 
 describe('penpot_ungroup_shapes', () => {
   const tool = getTool('penpot_ungroup_shapes')
+
+  it('moves the children out to where the group sits, then deletes the group', async () => {
+    const objects = {
+      [ROOT_FRAME_ID]: makeRootFrame(['shape-x', 'group-1', 'shape-y']),
+      'shape-x': makeShape('shape-x', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID),
+      'shape-y': makeShape('shape-y', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID),
+      'group-1': { ...makeShape('group-1', 'group', 0, 0, 100, 100, ROOT_FRAME_ID, ROOT_FRAME_ID), shapes: ['child-a', 'child-b'] },
+      'child-a': makeShape('child-a', 'rect', 0, 0, 10, 10, 'group-1', ROOT_FRAME_ID),
+      'child-b': makeShape('child-b', 'rect', 0, 0, 10, 10, 'group-1', ROOT_FRAME_ID),
+    }
+    const client = makeClient(PAGE, objects)
+    const result = await tool.handler(client, { fileId: 'file1', pageId: PAGE, groupId: 'group-1' })
+
+    expect(result).toMatchObject({ ungroupedShapeIds: ['child-a', 'child-b'], parentId: ROOT_FRAME_ID, revn: 1 })
+    // The move must come first: deleting a group takes whatever children it still has with it.
+    expect(sentTransitChanges(client)).toEqual([
+      { type: 'mov-objects', 'page-id': PAGE, 'parent-id': ROOT_FRAME_ID, shapes: ['child-a', 'child-b'], index: 1 },
+      { type: 'del-obj', 'page-id': PAGE, id: 'group-1' },
+    ])
+  })
   const PAGE = 'page1'
-
-  it('dissolves a group and reparents its children to the group\'s parent', async () => {
-    // Root: [grp, shape-c]. grp contains [shape-a, shape-b].
-    const shapeA = makeShape('shape-a', 'rect', 10, 10, 100, 50, 'grp', ROOT_FRAME_ID)
-    const shapeB = makeShape('shape-b', 'rect', 20, 20, 80, 40, 'grp', ROOT_FRAME_ID)
-    const grp = makeShape('grp', 'group', 10, 10, 100, 50, ROOT_FRAME_ID, ROOT_FRAME_ID, ['shape-a', 'shape-b'])
-    const shapeC = makeShape('shape-c', 'rect', 200, 200, 50, 50, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const root = makeRootFrame(['grp', 'shape-c'])
-
-    const objects = { [ROOT_FRAME_ID]: root, grp, 'shape-a': shapeA, 'shape-b': shapeB, 'shape-c': shapeC }
-    const client = makeClient(PAGE, objects)
-
-    const result = await tool.handler(client, { fileId: 'file1', pageId: PAGE, groupId: 'grp' })
-
-    expect(result).toMatchObject({ ungroupedShapeIds: ['shape-a', 'shape-b'], parentId: ROOT_FRAME_ID, revn: 1 })
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-
-    // 1st & 2nd changes: reparent shape-a and shape-b to root frame
-    const reparentA = changes[0]
-    expect(reparentA.type).toBe('add-obj')
-    expect(reparentA.id).toBe('shape-a')
-    expect(reparentA.obj['parent-id']).toBe(ROOT_FRAME_ID)
-    expect(reparentA.obj['frame-id']).toBe(ROOT_FRAME_ID)
-    expect(reparentA.obj.parentId).toBeUndefined()
-    expect(reparentA.obj.transformInverse).toBeUndefined()
-
-    const reparentB = changes[1]
-    expect(reparentB.type).toBe('add-obj')
-    expect(reparentB.id).toBe('shape-b')
-    expect(reparentB.obj['parent-id']).toBe(ROOT_FRAME_ID)
-
-    // 3rd change: update root frame's shapes — grp replaced by [shape-a, shape-b]
-    const parentUpdate = changes[2]
-    expect(parentUpdate.type).toBe('add-obj')
-    expect(parentUpdate.id).toBe(ROOT_FRAME_ID)
-    expect(parentUpdate.obj.shapes).toEqual(['shape-a', 'shape-b', 'shape-c'])
-
-    // 4th change: delete the group
-    const deleteChange = changes[3]
-    expect(deleteChange.type).toBe('del-obj')
-    expect(deleteChange.id).toBe('grp')
-  })
-
-  it('places ungrouped children at the group\'s original z-order position', async () => {
-    // Root: [x, grp, z]. grp contains [a, b]. After ungroup: [x, a, b, z].
-    const shapeX = makeShape('shape-x', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const shapeZ = makeShape('shape-z', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
-    const shapeA = makeShape('shape-a', 'rect', 0, 0, 10, 10, 'grp', ROOT_FRAME_ID)
-    const shapeB = makeShape('shape-b', 'rect', 0, 0, 10, 10, 'grp', ROOT_FRAME_ID)
-    const grp = makeShape('grp', 'group', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID, ['shape-a', 'shape-b'])
-    const root = makeRootFrame(['shape-x', 'grp', 'shape-z'])
-    const objects = { [ROOT_FRAME_ID]: root, grp, 'shape-x': shapeX, 'shape-z': shapeZ, 'shape-a': shapeA, 'shape-b': shapeB }
-
-    const client = makeClient(PAGE, objects)
-    await tool.handler(client, { fileId: 'file1', pageId: PAGE, groupId: 'grp' })
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-    const parentUpdate = changes.find((c: { type: string; id: string }) => c.type === 'add-obj' && c.id === ROOT_FRAME_ID)
-    expect(parentUpdate.obj.shapes).toEqual(['shape-x', 'shape-a', 'shape-b', 'shape-z'])
-  })
 
   it('throws if the shape is not a group', async () => {
     const shapeA = makeShape('shape-a', 'rect', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID)
@@ -378,22 +242,6 @@ describe('penpot_ungroup_shapes', () => {
     ).rejects.toThrow('bad-page')
   })
 
-  it('handles a group with no children gracefully', async () => {
-    const grp = makeShape('grp', 'group', 0, 0, 10, 10, ROOT_FRAME_ID, ROOT_FRAME_ID, [])
-    const root = makeRootFrame(['grp'])
-    const client = makeClient(PAGE, { [ROOT_FRAME_ID]: root, grp })
-
-    const result = await tool.handler(client, { fileId: 'file1', pageId: PAGE, groupId: 'grp' })
-    expect((result as { ungroupedShapeIds: string[] }).ungroupedShapeIds).toEqual([])
-
-    const [, , , changes] = (client.updateFile as ReturnType<typeof vi.fn>).mock.calls[0]!
-    const parentUpdate = changes.find((c: { type: string; id: string }) => c.type === 'add-obj' && c.id === ROOT_FRAME_ID)
-    expect(parentUpdate.obj.shapes).toEqual([])
-
-    const deleteChange = changes[changes.length - 1]
-    expect(deleteChange.type).toBe('del-obj')
-    expect(deleteChange.id).toBe('grp')
-  })
 })
 
 // ── tool registration ────────────────────────────────────────────────────────

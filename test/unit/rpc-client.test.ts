@@ -325,6 +325,45 @@ describe('PenpotRpcClient', () => {
       expect((err as PenpotStaleWriteError).result.revn).toBe(12)
     })
 
+    it('ignores the lagged entry for its own change-set (Penpot echoes it back on every write)', async () => {
+      // files_update.clj: lagged = "Every change stored after the incoming revision, this one included".
+      const ownOnly = {
+        revn: 11,
+        lagged: [{ id: 'cs1', revn: 11, fileId: 'file-abc', sessionId: 'my-session', changes: [] }],
+      }
+      fetchMock.mockResolvedValueOnce(mockResponse(200, JSON.stringify(ownOnly)))
+      await expect(client.updateFile('file-abc', 10, 0, [], 'my-session')).resolves.toEqual(ownOnly)
+    })
+
+    it('counts only change-sets from other sessions as concurrent', async () => {
+      const mixed = {
+        revn: 12,
+        lagged: [
+          { id: 'cs1', revn: 11, fileId: 'file-abc', sessionId: 'browser-tab', changes: [] },
+          { id: 'cs2', revn: 12, fileId: 'file-abc', sessionId: 'my-session', changes: [] },
+        ],
+      }
+      fetchMock.mockResolvedValueOnce(mockResponse(200, JSON.stringify(mixed)))
+      const err = await client.updateFile('file-abc', 10, 0, [], 'my-session').catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(PenpotStaleWriteError)
+      expect((err as PenpotStaleWriteError).laggedCount).toBe(1)
+    })
+
+    it('updateFileTransit posts the changes as transit+json with real UUIDs and applies the same check', async () => {
+      const { movObjects } = await import('../../src/shape-builders.js')
+      const own = { revn: 3, lagged: [{ id: 'cs', revn: 3, fileId: 'file-abc', sessionId: 'my-session', changes: [] }] }
+      fetchMock.mockResolvedValueOnce(mockResponse(200, JSON.stringify(own)))
+      await expect(
+        client.updateFileTransit('file-abc', 2, 0, [movObjects('page-1', 'parent-1', ['s1', 's2'], 0)], 'my-session'),
+      ).resolves.toEqual(own)
+      const [, init] = fetchMock.mock.calls.at(-1)!
+      expect(init.headers['Content-Type']).toBe('application/transit+json')
+      expect(JSON.parse(init.body)).toEqual([
+        '^ ', '~:id', '~ufile-abc', '~:session-id', '~umy-session', '~:revn', 2, '~:vern', 0,
+        '~:changes', [['^ ', '~:type', '~:mov-objects', '~:page-id', '~upage-1', '~:parent-id', '~uparent-1', '~:shapes', ['~us1', '~us2'], '~:index', 0]],
+      ])
+    })
+
     it('does not throw when lagged field is missing from the response', async () => {
       // Older Penpot versions may omit the lagged field entirely.
       const resultWithoutLagged = { revn: 5 }

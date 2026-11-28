@@ -8,19 +8,33 @@
  * Auth: a Penpot access token (never logged, never echoed).
  */
 
+import { encodeMap, uuid, type TransitValue } from './transit.js'
+
 export class PenpotRpcError extends Error {
   constructor(
     public readonly method: string,
     public readonly status: number,
     public readonly body: unknown,
   ) {
-    super(`${method} failed: HTTP ${status}`)
+    super(`${method} failed: HTTP ${status}${describeErrorBody(body)}`)
   }
+}
+
+/** Penpot's own account of a failed call (`code`, `hint`, the start of a schema `explain`), for the error message. */
+function describeErrorBody(body: unknown): string {
+  if (typeof body === 'string') return body ? ` — ${body.slice(0, 300)}` : ''
+  if (!body || typeof body !== 'object') return ''
+  const { code, hint, explain } = body as { code?: unknown; hint?: unknown; explain?: unknown }
+  const parts = [code, hint, typeof explain === 'string' ? explain.slice(0, 600) : undefined].filter(
+    (part) => typeof part === 'string' && part !== '',
+  )
+  return parts.length > 0 ? ` — ${parts.join(': ')}` : ''
 }
 
 /**
  * Thrown by `updateFile` when Penpot reports that changes from another session
- * landed before ours (i.e. `lagged` in the `update-file` response is non-empty).
+ * landed before ours (i.e. `lagged` in the `update-file` response holds a change-set
+ * with a session id other than our own).
  *
  * The write DID succeed — Penpot applied our changes on top of the lagged ones —
  * but the resulting file state may not be what was intended. The caller should
@@ -55,6 +69,8 @@ export class PenpotRpcClient {
     method: string,
     httpMethod: 'GET' | 'POST',
     params: Record<string, unknown>,
+    /** A ready-made transit+json body to POST instead of `params` as JSON. */
+    transitBody?: string,
   ): Promise<unknown> {
     const headers: Record<string, string> = {
       Authorization: `Token ${this.token}`,
@@ -68,8 +84,8 @@ export class PenpotRpcClient {
       const qs = new URLSearchParams(params as Record<string, string>).toString()
       if (qs) url += `?${qs}`
     } else {
-      headers['Content-Type'] = 'application/json'
-      body = JSON.stringify(params)
+      headers['Content-Type'] = transitBody === undefined ? 'application/json' : 'application/transit+json'
+      body = transitBody ?? JSON.stringify(params)
     }
 
     const res = await fetch(url, { method: httpMethod, headers, body })
@@ -198,8 +214,36 @@ export class PenpotRpcClient {
       vern,
       changes,
     })) as UpdateFileResult
-    if (result.lagged && result.lagged.length > 0) {
-      throw new PenpotStaleWriteError(result.lagged.length, result)
+    return this.checkConcurrentWrites(result, sessionId)
+  }
+
+  /**
+   * `update-file` for Penpot's own structural changes (`mov-objects`, `reorder-children`), sent as
+   * transit+json. Penpot types their shape-id lists as `any`, so over JSON the ids arrive as plain
+   * strings, match no shape, and the change is accepted and silently does nothing (verified live);
+   * transit carries them as real UUIDs. Build the changes with `movObjects`/`reorderChildrenChange`
+   * in shape-builders.ts. A tool that also sends a JSON `updateFile` for the same edit passes the
+   * same `sessionId` to both, so the first write isn't mistaken for someone else's.
+   */
+  async updateFileTransit(
+    fileId: string,
+    revn: number,
+    vern: number,
+    changes: TransitValue[],
+    sessionId: string = crypto.randomUUID(),
+  ): Promise<UpdateFileResult> {
+    const body = encodeMap({ id: uuid(fileId), 'session-id': uuid(sessionId), revn, vern, changes })
+    const result = (await this.call('update-file', 'POST', {}, body)) as UpdateFileResult
+    return this.checkConcurrentWrites(result, sessionId)
+  }
+
+  private checkConcurrentWrites(result: UpdateFileResult, sessionId: string): UpdateFileResult {
+    // `lagged` is every change-set stored after the revn we sent, the one this call just wrote
+    // included (Penpot's files_update.clj: "Every change stored after the incoming revision,
+    // this one included"), so only entries from another session mean a concurrent edit.
+    const concurrent = (result.lagged ?? []).filter((entry) => entry.sessionId !== sessionId)
+    if (concurrent.length > 0) {
+      throw new PenpotStaleWriteError(concurrent.length, result)
     }
     return result
   }
@@ -227,7 +271,9 @@ export class PenpotRpcClient {
     formData.append('file-id', fileId)
     formData.append('is-local', String(isLocal))
     formData.append('name', name)
-    formData.append('content', new Blob([content.buffer as ArrayBuffer], { type: mtype }), `${name}.${ext}`)
+    // Not `content.buffer`: a small Buffer is a view into Node's shared allocation pool, so its
+    // underlying ArrayBuffer is the whole pool and the upload would be other data entirely.
+    formData.append('content', new Blob([new Uint8Array(content)], { type: mtype }), `${name}.${ext}`)
 
     const res = await fetch(url, {
       method: 'POST',
@@ -425,9 +471,34 @@ export type FileSummary = {
   name: string
   data: {
     pages: string[]
-    pagesIndex: Record<string, { id: string; name: string; objects: Record<string, unknown> }>
+    /** `flows`: the page's prototype flows by id (see tools/prototype.ts). */
+    pagesIndex: Record<string, { id: string; name: string; objects: Record<string, unknown>; flows?: Record<string, FileFlow> }>
     components?: Record<string, FileComponent>
+    /** The file's text styles (Penpot calls them typographies), by id. */
+    typographies?: Record<string, FileTypography>
+    /** The file's own design-token library and which of its themes are active (see tools/tokens.ts). */
+    tokensLib?: unknown
+    tokensStatus?: { activeThemeIds?: string[] }
   }
+}
+
+/** A prototype flow as `get-file` returns it: a named board the viewer starts playing from. */
+export type FileFlow = { id: string; name: string; startingFrame: string }
+
+/** A text style as `get-file` returns it: a name plus the font values a text using it carries. */
+export type FileTypography = {
+  id: string
+  name: string
+  path?: string | null
+  fontId: string
+  fontFamily: string
+  fontVariantId: string
+  fontSize: string
+  fontWeight: string
+  fontStyle: string
+  lineHeight: string
+  letterSpacing: string
+  textTransform: string
 }
 
 export type Change = Record<string, unknown>

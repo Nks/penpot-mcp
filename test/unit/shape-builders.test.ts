@@ -14,6 +14,7 @@ import {
   extractEditableFields,
   cloneComponentInstance,
   cloneShapes,
+  placeInComponent,
   reorderChildren,
   computeAlignment,
   computeDistribution,
@@ -435,7 +436,8 @@ describe('text', () => {
       const leaves = content.children[0]!.children[0]!.children
       expect(leaves).toHaveLength(3)
       expect(leaves[0]!.text).toBe('Normal ')
-      expect(leaves[0]!['font-weight']).toBeUndefined()
+      // A run carries the paragraph's style under its own: Penpot draws it from its own attributes.
+      expect(leaves[0]).toMatchObject({ 'font-family': 'Inter', 'font-size': '14', 'font-weight': '400' })
       expect(leaves[1]!.text).toBe('Bold')
       expect(leaves[1]!['font-weight']).toBe('700')
       expect(leaves[2]!.text).toBe(' Italic')
@@ -509,7 +511,7 @@ describe('text', () => {
       }
       const para = content.children[0]!.children[0]!
       expect(para.fills).toEqual(redFill)
-      expect(para.children[0]!.fills).toBeUndefined() // inherits from paragraph
+      expect(para.children[0]!.fills).toEqual(redFill) // the paragraph's, written on the run
       expect(para.children[1]!.fills).toEqual(blueFill) // range override
       // Shape-level fills come from the first range's fills (none → fallback to para → red)
       expect(obj.fills).toEqual(redFill)
@@ -529,7 +531,7 @@ describe('text', () => {
       expect(obj.fills).toEqual([{ 'fill-color': '#000000', 'fill-opacity': 1 }])
     })
 
-    it('omits paragraph-level fields when not provided (no spurious keys)', () => {
+    it('always gives a paragraph and its runs a font and a fill (a run without a font is not drawn)', () => {
       const obj = text({
         name: 'T',
         x: 0,
@@ -541,12 +543,12 @@ describe('text', () => {
         paragraphs: [{ textAlign: 'right', ranges: [{ text: 'hi' }] }],
       })
       const content = obj.content as {
-        children: Array<{ children: Array<Record<string, unknown>> }>
+        children: Array<{ children: Array<Record<string, unknown> & { children: Array<Record<string, unknown>> }> }>
       }
       const para = content.children[0]!.children[0]!
-      expect(para['text-align']).toBe('right')
-      expect('font-family' in para).toBe(false)
-      expect('font-size' in para).toBe(false)
+      const defaults = { 'font-family': 'Inter', 'font-size': '14', 'font-weight': '400', fills: [{ 'fill-color': '#000000', 'fill-opacity': 1 }] }
+      expect(para).toMatchObject({ 'text-align': 'right', ...defaults })
+      expect(para.children[0]).toEqual({ text: 'hi', ...defaults })
     })
   })
 })
@@ -1105,6 +1107,31 @@ describe('cloneComponentInstance', () => {
     expect(childChange!.obj['shape-ref']).toBe(childId)
   })
 
+  it('makes the copy what Penpot makes of a main: a component root linked to it, a component nested in the main still a nested copy', () => {
+    // The main as get-file returns it: a variant of a component, holding a copy of another component.
+    const main: Record<string, ShapeNode> = {
+      [rootId]: {
+        ...objects[rootId]!,
+        componentId: 'comp-1', componentFile: 'file-1', componentRoot: true, mainInstance: true, variantId: 'set-1', variantName: 'Primary',
+      },
+      [childId]: { ...objects[childId]!, componentId: 'comp-icon', componentFile: 'lib-1', shapeRef: 'icon-main', touched: ['geometry-group'] },
+    }
+    const args = {
+      pageId: 'page-1', objects: main, mainRootId: rootId, componentId: 'comp-1', componentFileId: 'file-1',
+      parentId: ROOT_FRAME_ID, frameId: ROOT_FRAME_ID, dx: 0, dy: 0,
+    }
+    const [root, child] = cloneComponentInstance(args).map((c) => c.obj)
+    expect(root).toMatchObject({ 'component-id': 'comp-1', 'component-file': 'file-1', 'component-root': true, 'shape-ref': rootId })
+    for (const key of ['componentId', 'componentFile', 'componentRoot', 'mainInstance', 'main-instance', 'variantId', 'variantName']) {
+      expect(root).not.toHaveProperty(key)
+    }
+    // The nested component keeps its own identity, and is linked to its place in the main.
+    expect(child).toMatchObject({ componentId: 'comp-icon', componentFile: 'lib-1', 'shape-ref': childId })
+    for (const key of ['shapeRef', 'touched', 'componentRoot', 'component-root']) expect(child).not.toHaveProperty(key)
+    // Placed inside another component the copy is a nested one: not a component root.
+    expect(cloneComponentInstance({ ...args, nested: true })[0]!.obj).not.toHaveProperty('component-root')
+  })
+
   it("points the cloned child's frame-id at the cloned ROOT's new id, not the caller's frameId param", () => {
     // Regression test: a frame's children must have frame-id pointing at the
     // frame itself, not at whatever frame contains the frame. An earlier
@@ -1269,24 +1296,125 @@ describe('cloneShapes', () => {
     expect(ids).not.toContain(childId)
   })
 
-  it('carries over existing component/variant tags unchanged (clone of a main instance stays tagged)', () => {
-    const taggedObjects: Record<string, ShapeNode> = {
+  it("makes the clone of a component's main a copy of that component, not a second main", () => {
+    // Versions up to 0.3.0 carried the main's tags over: two shapes tagged as the one main.
+    const main: Record<string, ShapeNode> = {
       ...objects,
       [rootId]: {
         ...objects[rootId]!,
-        'component-id': 'comp-1',
-        'component-file': 'file-1',
-        'component-root': true,
-        'main-instance': true,
+        componentId: 'comp-1', componentFile: 'file-1', componentRoot: true, mainInstance: true, variantId: 'set-1', variantName: 'Primary',
       },
     }
-    const changes = cloneShapes({ pageId: 'page-1', objects: taggedObjects, rootId, dx: 0, dy: 0 })
-    expect(changes[0]!.obj['component-id']).toBe('comp-1')
-    expect(changes[0]!.obj['component-root']).toBe(true)
+    const [root, child] = cloneShapes({ pageId: 'page-1', objects: main, rootId, dx: 0, dy: 0 }).map((c) => c.obj)
+    expect(root).toMatchObject({ componentId: 'comp-1', componentFile: 'file-1', 'component-root': true, 'shape-ref': rootId })
+    for (const key of ['mainInstance', 'main-instance', 'componentRoot', 'variantId', 'variantName']) expect(root).not.toHaveProperty(key)
+    expect(child!['shape-ref']).toBe(childId)
+    // Landing inside another component it is a nested copy.
+    expect(cloneShapes({ pageId: 'page-1', objects: main, rootId, dx: 0, dy: 0, into: { inCopy: true, inMain: false, inComponent: true } })[0]!.obj).not.toHaveProperty('component-root')
+  })
+
+  it('leaves a cloned board plain, whatever it holds: a main becomes a copy, a copy stays one, a board of variants is a board', () => {
+    const board: Record<string, ShapeNode> = {
+      [rootId]: { ...objects[rootId]!, isVariantContainer: true, variantId: rootId, shapes: [childId, 'copy'] },
+      [childId]: {
+        ...objects[childId]!,
+        componentId: 'comp-1', componentFile: 'file-1', componentRoot: true, mainInstance: true, variantId: rootId, variantName: 'Primary',
+      },
+      copy: { ...objects[childId]!, id: 'copy', componentId: 'comp-2', componentFile: 'file-1', componentRoot: true, shapeRef: 'main-2' },
+    }
+    const [root, main, copy] = cloneShapes({ pageId: 'page-1', objects: board, rootId, dx: 0, dy: 0 }).map((c) => c.obj)
+    for (const key of ['isVariantContainer', 'variantId', 'shape-ref', 'component-root']) expect(root).not.toHaveProperty(key)
+    expect(main).toMatchObject({ componentId: 'comp-1', 'component-root': true, 'shape-ref': childId })
+    for (const key of ['mainInstance', 'variantId', 'variantName']) expect(main).not.toHaveProperty(key)
+    expect(copy).toMatchObject({ componentId: 'comp-2', 'component-root': true, shapeRef: 'main-2' })
+    expect(copy).not.toHaveProperty('shape-ref')
+  })
+
+  it('marks a cloned copy of a component a component root where it stands on its own, and not inside another component', () => {
+    // A copy nested in another component, as Penpot stores it: a head without component-root.
+    const nested: Record<string, ShapeNode> = {
+      ...objects,
+      [rootId]: { ...objects[rootId]!, componentId: 'comp-1', componentFile: 'file-1', shapeRef: 'main-1' },
+    }
+    const out = cloneShapes({ pageId: 'page-1', objects: nested, rootId, parentId: ROOT_FRAME_ID, frameId: ROOT_FRAME_ID, dx: 0, dy: 0 })[0]!.obj
+    expect(out).toMatchObject({ componentId: 'comp-1', shapeRef: 'main-1', 'component-root': true })
+
+    const standing = { ...nested, [rootId]: { ...nested[rootId]!, componentRoot: true } }
+    const into = cloneShapes({ pageId: 'page-1', objects: standing, rootId, dx: 0, dy: 0, into: { inCopy: true, inMain: false, inComponent: true } })[0]!.obj
+    expect(into).not.toHaveProperty('componentRoot')
+    expect(into).not.toHaveProperty('component-root')
+  })
+
+  it('makes a plain shape of a part of a copy cloned on its own, and keeps a component nested in it a copy', () => {
+    // `src-root` is a group inside some copy: linked to the main, not a component itself. It holds a nested copy.
+    const part: Record<string, ShapeNode> = {
+      [rootId]: { ...objects[rootId]!, shapeRef: 'main-group', touched: ['geometry-group'], remoteSynced: true },
+      [childId]: {
+        ...objects[childId]!,
+        componentId: 'comp-icon', componentFile: 'file-1', shapeRef: 'main-icon', touched: ['fill-group', 'swap-slot-11111111-1111-4111-8111-111111111111'],
+      },
+    }
+    const [root, nested] = cloneShapes({ pageId: 'page-1', objects: part, rootId, dx: 0, dy: 0 }).map((c) => c.obj)
+    for (const key of ['shapeRef', 'shape-ref', 'touched', 'remoteSynced']) expect(root).not.toHaveProperty(key)
+    // The nested copy now stands on its own, under a plain shape: a component root, out of the slot it was swapped into.
+    expect(nested).toMatchObject({ componentId: 'comp-icon', componentFile: 'file-1', shapeRef: 'main-icon', 'component-root': true, touched: ['fill-group'] })
+
+    // Inside a copy, a nested copy cloned as a whole keeps its slot.
+    const inCopy = cloneShapes({ pageId: 'page-1', objects: part, rootId: childId, dx: 0, dy: 0, into: { inCopy: true, inMain: false, inComponent: true } })
+    expect(inCopy[0]!.obj.touched).toEqual(['fill-group', 'swap-slot-11111111-1111-4111-8111-111111111111'])
+    expect(inCopy[0]!.obj).not.toHaveProperty('component-root')
+  })
+
+  it("points a cloned grid board's cells at the clones of the shapes they hold", () => {
+    const cells = {
+      'cell-1': { id: 'cell-1', row: 1, rowSpan: 1, column: 1, columnSpan: 1, position: 'auto', shapes: [childId] },
+      'cell-2': { id: 'cell-2', row: 1, rowSpan: 1, column: 2, columnSpan: 1, position: 'auto', shapes: [] },
+    }
+    const grid: Record<string, ShapeNode> = { ...objects, [rootId]: { ...objects[rootId]!, layout: 'grid', layoutGridCells: cells } }
+    const [root, child] = cloneShapes({ pageId: 'page-1', objects: grid, rootId, dx: 0, dy: 0 }).map((c) => c.obj)
+    expect(root!.layoutGridCells).toEqual({ 'cell-1': { ...cells['cell-1'], shapes: [child!.id] }, 'cell-2': cells['cell-2'] })
+    // The source board's cells are not touched.
+    expect(grid[rootId]!.layoutGridCells).toBe(cells)
+    expect(cells['cell-1'].shapes).toEqual([childId])
+
+    // The same for a copy of a component whose main is a grid board.
+    const [copyRoot, copyChild] = cloneComponentInstance({
+      pageId: 'page-1', objects: grid, mainRootId: rootId, componentId: 'comp-1', componentFileId: 'file-1',
+      parentId: ROOT_FRAME_ID, frameId: ROOT_FRAME_ID, dx: 0, dy: 0,
+    }).map((c) => c.obj)
+    expect((copyRoot!.layoutGridCells as typeof cells)['cell-1'].shapes).toEqual([copyChild!.id])
   })
 
   it('throws when the root shape id is not found in objects', () => {
     expect(() => cloneShapes({ pageId: 'page-1', objects, rootId: 'missing', dx: 0, dy: 0 })).toThrow(/not found/)
+  })
+})
+
+describe('placeInComponent', () => {
+  const shapes: Record<string, ShapeNode> = {
+    [ROOT_FRAME_ID]: { id: ROOT_FRAME_ID, type: 'frame', parentId: ROOT_FRAME_ID },
+    board: { id: 'board', type: 'frame', parentId: ROOT_FRAME_ID },
+    main: { id: 'main', type: 'frame', parentId: 'board', componentId: 'c1', mainInstance: true },
+    'main-group': { id: 'main-group', type: 'group', parentId: 'main' },
+    'nested-copy': { id: 'nested-copy', type: 'frame', parentId: 'main-group', componentId: 'c2', shapeRef: 'm2' },
+    'added-to-nested': { id: 'added-to-nested', type: 'group', parentId: 'nested-copy' },
+    copy: { id: 'copy', type: 'frame', parentId: ROOT_FRAME_ID, componentId: 'c1', componentRoot: true, shapeRef: 'main' },
+    'copy-group': { id: 'copy-group', type: 'group', parentId: 'copy', shapeRef: 'main-group' },
+  }
+  const place = (parentId: string) => placeInComponent(shapes, parentId)
+
+  it('tells where a shape put under a parent stands, as Penpot does', () => {
+    const none = { inCopy: false, inMain: false, inComponent: false }
+    expect(place(ROOT_FRAME_ID)).toEqual(none)
+    expect(place('board')).toEqual(none)
+    expect(place('missing')).toEqual(none)
+    expect(place('main')).toEqual({ inCopy: false, inMain: true, inComponent: true })
+    expect(place('main-group')).toEqual({ inCopy: false, inMain: true, inComponent: true })
+    expect(place('copy')).toEqual({ inCopy: true, inMain: false, inComponent: true })
+    expect(place('copy-group')).toEqual({ inCopy: true, inMain: false, inComponent: true })
+    // A copy nested in a main is a copy; a shape added inside it is not of the main, the nearest component being that copy.
+    expect(place('nested-copy')).toEqual({ inCopy: true, inMain: false, inComponent: true })
+    expect(place('added-to-nested')).toEqual(none)
   })
 })
 

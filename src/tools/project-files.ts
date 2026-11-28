@@ -17,6 +17,15 @@ export type ToolDefinition<TInput> = {
   handler: (client: PenpotRpcClient, input: TInput) => Promise<unknown>
 }
 
+/**
+ * Penpot keeps a deleted project or file in the trash for a week and still returns it from its
+ * listing calls, marked with the `deletedAt` at which it will be purged (seen live: a team's
+ * listing carrying hundreds of deleted scratch projects). A listing is of what is there.
+ */
+function withoutTrashed(listing: unknown): unknown {
+  return Array.isArray(listing) ? listing.filter((entry) => !(entry as { deletedAt?: unknown } | null)?.deletedAt) : listing
+}
+
 const listTeams: ToolDefinition<Record<string, never>> = {
   name: 'penpot_list_teams',
   description: 'List all Penpot teams accessible to the configured access token.',
@@ -28,14 +37,14 @@ const listProjects: ToolDefinition<{ teamId: string }> = {
   name: 'penpot_list_projects',
   description: 'List all projects within a Penpot team.',
   inputSchema: z.object({ teamId: z.string().min(1) }),
-  handler: (client, { teamId }) => client.getProjects(teamId),
+  handler: async (client, { teamId }) => withoutTrashed(await client.getProjects(teamId)),
 }
 
 const listFiles: ToolDefinition<{ projectId: string }> = {
   name: 'penpot_list_files',
   description: 'List all files within a Penpot project.',
   inputSchema: z.object({ projectId: z.string().min(1) }),
-  handler: (client, { projectId }) => client.getProjectFiles(projectId),
+  handler: async (client, { projectId }) => withoutTrashed(await client.getProjectFiles(projectId)),
 }
 
 const createProject: ToolDefinition<{ teamId: string; name: string }> = {

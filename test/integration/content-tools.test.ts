@@ -10,6 +10,9 @@
  */
 import { describe, it, expect } from 'vitest'
 import { contentTools } from '../../src/tools/content.js'
+import { restoreShapeAsAddObj, type ShapeNode } from '../../src/shape-builders.js'
+import { colorTools } from '../../src/tools/colors.js'
+import { withFileLock } from '../../src/file-lock.js'
 import type { PenpotRpcClient } from '../../src/rpc-client.js'
 import { hasPenpotCredentials, withScratchProject, callTool, makeClient, TEST_TOKENS_PATH } from './helpers/scratch-project.js'
 
@@ -559,6 +562,225 @@ d('penpot_clone_shapes', () => {
       await expect(
         callTool(cloneShapes, client, { fileId, pageId, shapeIds: ['00000000-0000-0000-0000-000000000001'] }),
       ).rejects.toThrow(/not found/)
+    })
+  })
+
+  it('copies shapes onto another page of the file: placed at its top level, linked to each other, component copies still linked', async () => {
+    await withScratchProject('clone-to-page', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const call = (name: string, input: Record<string, unknown> = {}): Promise<any> =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async (page: string): Promise<Record<string, any>> => (await client.getFile(fileId)).data.pagesIndex[page]!.objects
+      const ROOT = '00000000-0000-0000-0000-000000000000'
+
+      const [home, detail, menu] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+      const made = await call('penpot_add_shapes', {
+        shapes: [
+          { type: 'frame', id: home, name: 'Home', x: 100, y: 50, width: 300, height: 200 },
+          {
+            type: 'rect', name: 'Button', x: 110, y: 60, width: 80, height: 30, parentId: home, fillColor: '#101828',
+            interactions: [{ destinationId: detail }, { eventType: 'mouse-enter', actionType: 'open-overlay', destinationId: menu }],
+          },
+          { type: 'text', name: 'Title', x: 110, y: 110, width: 120, height: 20, parentId: home, characters: 'Hello' },
+          { type: 'frame', id: detail, name: 'Detail', x: 500, y: 50, width: 300, height: 200 },
+          { type: 'rect', name: 'Back', x: 510, y: 60, width: 60, height: 20, parentId: detail, interactions: [{ destinationId: home }] },
+          { type: 'frame', id: menu, name: 'Menu', x: 900, y: 50, width: 120, height: 80 },
+        ],
+      })
+      const button = made.shapeIds[1] as string
+      const chip = await call('penpot_create_component', {
+        componentName: 'Chip',
+        shapes: [{ type: 'rect', name: 'Chip', x: 0, y: 400, width: 60, height: 24, fillColor: '#D38400' }],
+      })
+      await call('penpot_add_component_instance', { componentId: chip.componentId, x: 250, y: 60, parentId: home })
+      const { pageId: otherPage } = await call('penpot_create_page', { name: 'Copies' })
+      const sourceBefore = await read(pageId)
+
+      const copies = await call('penpot_clone_shapes', { shapeIds: [home, detail], targetPageId: otherPage })
+      const [homeCopy, detailCopy] = copies.clonedRootIds as [string, string]
+      let other = await read(otherPage)
+      const childOf = (parent: string, name: string) => other[parent].shapes.map((id: string) => other[id]).find((s: { name: string }) => s.name === name)
+
+      // On the other page: at the top level, in the order given, where they were on their own page.
+      expect(other[ROOT].shapes).toEqual([homeCopy, detailCopy])
+      expect(other[homeCopy]).toMatchObject({ name: 'Home', parentId: ROOT, frameId: ROOT, x: 100, y: 50, width: 300, height: 200 })
+      expect(other[homeCopy].shapes).toHaveLength(3)
+      expect(childOf(homeCopy, 'Button')).toMatchObject({ parentId: homeCopy, frameId: homeCopy, x: 110, y: 60 })
+      expect(childOf(homeCopy, 'Title').content.children[0].children[0].children[0].text).toBe('Hello')
+      // Links between the copied boards follow the copies; the one to Menu, left behind, is gone.
+      expect(childOf(homeCopy, 'Button').interactions).toEqual([expect.objectContaining({ actionType: 'navigate', destination: detailCopy })])
+      expect(childOf(detailCopy, 'Back').interactions).toEqual([expect.objectContaining({ actionType: 'navigate', destination: homeCopy })])
+      expect(copies.droppedLinks).toEqual([{ shapeId: childOf(homeCopy, 'Button').id, destinationId: menu }])
+      expect(copies).not.toHaveProperty('externalLinks')
+      // The copy of the component is still a copy of that component, whose main stays where it was.
+      const chipCopy = childOf(homeCopy, 'Chip')
+      expect(chipCopy).toMatchObject({ componentId: chip.componentId, componentFile: fileId, shapeRef: chip.mainInstanceId })
+      expect(chipCopy.mainInstance).toBeUndefined()
+      // The page the shapes came from is as it was, links included.
+      const sourceAfter = await read(pageId)
+      expect(sourceAfter).toEqual(sourceBefore)
+      expect(sourceAfter[button].interactions).toHaveLength(2)
+
+      // Under a board of the other page when one is named: a board put there is not a viewer screen.
+      const nested = await call('penpot_clone_shapes', { shapeIds: [menu], targetPageId: otherPage, parentId: homeCopy, dx: -700, dy: 100 })
+      other = await read(otherPage)
+      const menuCopy = nested.clonedRootIds[0] as string
+      expect(other[menuCopy]).toMatchObject({ parentId: homeCopy, frameId: homeCopy, x: 200, y: 150, hideInViewer: true })
+      expect(other[homeCopy].shapes).toHaveLength(4)
+      expect(other[ROOT].shapes).toEqual([homeCopy, detailCopy])
+
+      // A parent has to be on the target page.
+      await expect(call('penpot_clone_shapes', { shapeIds: [menu], targetPageId: otherPage, parentId: home })).rejects.toThrow(/not found on page/)
+      expect(Object.keys(await read(otherPage))).toHaveLength(Object.keys(other).length)
+
+      // The component's main, copied over, is a copy of the component: the main stays the only one, where it was.
+      const mainCopied = await call('penpot_clone_shapes', { shapeIds: [chip.mainInstanceId], targetPageId: otherPage })
+      const copied = (await read(otherPage))[mainCopied.clonedRootIds[0]]
+      expect(copied).toMatchObject({ componentId: chip.componentId, componentFile: fileId, componentRoot: true, shapeRef: chip.mainInstanceId })
+      expect(copied.mainInstance).toBeUndefined()
+      expect((await client.getFile(fileId)).data.components![chip.componentId]).toMatchObject({ mainInstanceId: chip.mainInstanceId, mainInstancePage: pageId })
+    })
+  })
+
+  it("points a cloned grid board's cells at the clones of the shapes they hold", async () => {
+    await withScratchProject('clone-grid', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const call = (name: string, input: Record<string, unknown> = {}): Promise<any> =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async (): Promise<Record<string, any>> => (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects
+
+      const board = crypto.randomUUID()
+      const track = { type: 'flex', value: 1 }
+      const made = await call('penpot_add_shapes', {
+        shapes: [
+          { type: 'frame', id: board, name: 'Grid', x: 0, y: 0, width: 200, height: 100, layout: { type: 'grid', rows: [track], columns: [track, track] } },
+          { type: 'rect', name: 'A', x: 0, y: 0, width: 50, height: 50, parentId: board },
+          { type: 'rect', name: 'B', x: 100, y: 0, width: 50, height: 50, parentId: board },
+        ],
+      })
+      const [, a, b] = made.shapeIds as string[]
+      // Cells are what Penpot's editor keeps for a grid board, one per track crossing, each naming the shapes
+      // in it. This server writes none itself, so they are put on the board here as the editor stores them.
+      const [first, second] = [crypto.randomUUID(), crypto.randomUUID()]
+      const cells = {
+        [first]: { id: first, row: 1, rowSpan: 1, column: 1, columnSpan: 1, position: 'auto', alignSelf: 'auto', justifySelf: 'auto', shapes: [a] },
+        [second]: { id: second, row: 1, rowSpan: 1, column: 2, columnSpan: 1, position: 'auto', alignSelf: 'auto', justifySelf: 'auto', shapes: [b] },
+      }
+      const file = await client.getFile(fileId)
+      const stored = file.data.pagesIndex[pageId]!.objects[board] as ShapeNode
+      await client.updateFile(fileId, file.revn, file.vern, [restoreShapeAsAddObj(pageId, { ...stored, layoutGridCells: cells })])
+      expect((await read())[board].layoutGridCells).toEqual(cells)
+
+      const copy = (await call('penpot_clone_shapes', { shapeIds: [board], dy: 300 })).clonedRootIds[0] as string
+      const objects = await read()
+      const [aCopy, bCopy] = objects[copy].shapes as [string, string]
+      expect([aCopy, bCopy]).not.toEqual([a, b])
+      expect(objects[copy].layoutGridCells).toEqual({ [first]: { ...cells[first]!, shapes: [aCopy] }, [second]: { ...cells[second]!, shapes: [bCopy] } })
+      // The board it was cloned from keeps its own.
+      expect(objects[board].layoutGridCells).toEqual(cells)
+    })
+  })
+
+  it('keeps a component whole: its main is cloned as a copy, a component nested in it stays one, a set of variants takes no clone', async () => {
+    await withScratchProject('clone-components', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const call = (name: string, input: Record<string, unknown> = {}): Promise<any> =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async (): Promise<Record<string, any>> => (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects
+      const ROOT = '00000000-0000-0000-0000-000000000000'
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const mainsOf = (objects: Record<string, any>, componentId: string) =>
+        Object.values(objects).filter((s) => s.componentId === componentId && s.mainInstance).map((s) => s.id)
+
+      // "Icon", and "Card": a board that holds a label and a copy of Icon.
+      const icon = await call('penpot_create_component', {
+        componentName: 'Icon',
+        shapes: [{ type: 'rect', name: 'Icon', x: 0, y: 0, width: 24, height: 24, fillColor: '#D38400' }],
+      })
+      const cardRoot = crypto.randomUUID()
+      const card = await call('penpot_create_component', {
+        componentName: 'Card',
+        shapes: [
+          { type: 'frame', id: cardRoot, name: 'Card', x: 100, y: 0, width: 200, height: 100 },
+          { type: 'rect', name: 'Label', x: 110, y: 10, width: 80, height: 20, parentId: cardRoot, fillColor: '#101828' },
+        ],
+      })
+      const nestedIcon = (await call('penpot_add_component_instance', { componentId: icon.componentId, x: 110, y: 50, parentId: card.mainInstanceId })).instanceRootId
+      let objects = await read()
+      // Inside Card's main the copy of Icon is a nested copy; a copy placed on the page stands on its own.
+      expect(objects[nestedIcon]).toMatchObject({ componentId: icon.componentId, shapeRef: icon.mainInstanceId, parentId: card.mainInstanceId })
+      expect(objects[nestedIcon].componentRoot).toBeUndefined()
+
+      const placed = (await call('penpot_add_component_instance', { componentId: card.componentId, x: 100, y: 300 })).instanceRootId
+      objects = await read()
+      const childOf = (parent: string, name: string) => objects[parent].shapes.map((id: string) => objects[id]).find((s: { name: string }) => s.name === name)
+      expect(objects[placed]).toMatchObject({ componentId: card.componentId, componentFile: fileId, componentRoot: true, shapeRef: card.mainInstanceId, y: 300 })
+      expect(objects[placed].mainInstance).toBeUndefined()
+      expect(childOf(placed, 'Label')).toMatchObject({ shapeRef: childOf(card.mainInstanceId, 'Label').id })
+      expect(childOf(placed, 'Label').componentRoot).toBeUndefined()
+      // Icon inside the placed copy of Card: still a copy of Icon, linked to Icon's place in Card's main.
+      expect(childOf(placed, 'Icon')).toMatchObject({ componentId: icon.componentId, componentFile: fileId, shapeRef: nestedIcon })
+      expect(childOf(placed, 'Icon').componentRoot).toBeUndefined()
+
+      // Cloning the main gives the same as placing a copy, and leaves the component its one main.
+      const cloned = (await call('penpot_clone_shapes', { shapeIds: [card.mainInstanceId], dy: 600 })).clonedRootIds[0] as string
+      objects = await read()
+      expect(objects[cloned]).toMatchObject({ componentId: card.componentId, componentFile: fileId, componentRoot: true, shapeRef: card.mainInstanceId, y: 600 })
+      expect(objects[cloned].mainInstance).toBeUndefined()
+      expect(childOf(cloned, 'Icon')).toMatchObject({ componentId: icon.componentId, shapeRef: nestedIcon })
+      expect(childOf(cloned, 'Icon').componentRoot).toBeUndefined()
+      expect(mainsOf(objects, card.componentId)).toEqual([card.mainInstanceId])
+      expect((await client.getFile(fileId)).data.components![card.componentId]).toMatchObject({ mainInstanceId: card.mainInstanceId, mainInstancePage: pageId })
+      // The nested copy taken out of the main onto the page is a copy standing on its own.
+      const takenOut = (await call('penpot_clone_shapes', { shapeIds: [nestedIcon], parentId: ROOT, dy: 900 })).clonedRootIds[0] as string
+      expect((await read())[takenOut]).toMatchObject({ componentId: icon.componentId, shapeRef: icon.mainInstanceId, componentRoot: true, parentId: ROOT })
+      // Icon inside the placed copy of Card is linked to its place in Card's main. Cloned out of that copy it
+      // is a copy of Icon standing on its own, linked to Icon's main; cloned where it is, nothing changes.
+      const iconInCopy = childOf(placed, 'Icon').id as string
+      const relinked = (await call('penpot_clone_shapes', { shapeIds: [iconInCopy], parentId: ROOT, dy: 1200 })).clonedRootIds[0] as string
+      const beside = (await call('penpot_clone_shapes', { shapeIds: [iconInCopy], dx: 40 })).clonedRootIds[0] as string
+      // A shape picked out of a copy and cloned on its own is a plain shape.
+      const picked = (await call('penpot_clone_shapes', { shapeIds: [childOf(placed, 'Label').id], parentId: ROOT, dy: 1500 })).clonedRootIds[0] as string
+      objects = await read()
+      expect(objects[relinked]).toMatchObject({ componentId: icon.componentId, componentFile: fileId, shapeRef: icon.mainInstanceId, componentRoot: true, parentId: ROOT })
+      expect(objects[beside]).toMatchObject({ componentId: icon.componentId, shapeRef: nestedIcon, parentId: placed })
+      expect(objects[beside].componentRoot).toBeUndefined()
+      expect(objects[picked]).toMatchObject({ name: 'Label', parentId: ROOT, fills: childOf(card.mainInstanceId, 'Label').fills })
+      for (const key of ['shapeRef', 'componentId', 'componentRoot', 'touched']) expect(objects[picked][key]).toBeUndefined()
+
+      // A set of variants.
+      const set = await call('penpot_create_variant_group', {
+        groupName: 'Tag', x: 500, y: 0, width: 300, height: 60,
+        variants: [
+          { name: 'Default', properties: [{ name: 'Style', value: 'Default' }], shapes: [{ type: 'rect', name: 'Tag', x: 500, y: 0, width: 80, height: 24, fillColor: '#AAAAAA' }] },
+          { name: 'Muted', properties: [{ name: 'Style', value: 'Muted' }], shapes: [{ type: 'rect', name: 'Tag', x: 700, y: 0, width: 80, height: 24, fillColor: '#DDDDDD' }] },
+        ],
+      })
+      const variant = set.variants[0] as { componentId: string; mainInstanceId: string }
+      const before = await read()
+      await expect(call('penpot_clone_shapes', { shapeIds: [variant.mainInstanceId], dx: 100 })).rejects.toThrow(/takes variants only/)
+      expect(await read()).toEqual(before)
+      // Elsewhere a variant is cloned as a copy of its component, and the whole set as a plain board of copies.
+      const variantCopy = (await call('penpot_clone_shapes', { shapeIds: [variant.mainInstanceId], parentId: ROOT, dy: 300 })).clonedRootIds[0] as string
+      const setCopy = (await call('penpot_clone_shapes', { shapeIds: [set.containerId], dy: 600 })).clonedRootIds[0] as string
+      objects = await read()
+      expect(objects[variantCopy]).toMatchObject({ componentId: variant.componentId, componentRoot: true, shapeRef: variant.mainInstanceId, parentId: ROOT })
+      for (const key of ['mainInstance', 'variantId', 'variantName']) expect(objects[variantCopy][key]).toBeUndefined()
+      expect(objects[setCopy].isVariantContainer).toBeUndefined()
+      expect(objects[setCopy].variantId).toBeUndefined()
+      expect(objects[setCopy].shapes.map((id: string) => objects[id])).toEqual([
+        expect.objectContaining({ componentId: set.variants[0].componentId, componentRoot: true, shapeRef: set.variants[0].mainInstanceId }),
+        expect.objectContaining({ componentId: set.variants[1].componentId, componentRoot: true, shapeRef: set.variants[1].mainInstanceId }),
+      ])
+      // The set itself is as it was: two variants, each the one main of its component.
+      expect(objects[set.containerId]).toMatchObject({ isVariantContainer: true, shapes: set.variants.map((v: { mainInstanceId: string }) => v.mainInstanceId) })
+      for (const v of set.variants) expect(mainsOf(objects, v.componentId)).toEqual([v.mainInstanceId])
     })
   })
 })
@@ -1374,7 +1596,7 @@ d('opacity, hidden, blocked, blendMode fields', () => {
 
       const snapshot = await client.getFile(fileId)
       const shape = snapshot.data.pagesIndex[pageId]!.objects[result.shapeIds[0]!] as Record<string, unknown>
-      expect(shape['blend-mode']).toBe('multiply')
+      expect(shape.blendMode).toBe('multiply')
     })
   })
 
@@ -1432,7 +1654,7 @@ d('opacity, hidden, blocked, blendMode fields', () => {
       // Verify
       const snapshot = await client.getFile(fileId)
       const shape = snapshot.data.pagesIndex[pageId]!.objects[shapeId] as Record<string, unknown>
-      expect(shape['blend-mode']).toBe('screen')
+      expect(shape.blendMode).toBe('screen')
     })
   })
 
@@ -1465,7 +1687,7 @@ d('opacity, hidden, blocked, blendMode fields', () => {
       expect(shape.opacity).toBe(0.75)
       expect(shape.hidden).toBe(false)
       expect(shape.blocked).toBe(true)
-      expect(shape['blend-mode']).toBe('overlay')
+      expect(shape.blendMode).toBe('overlay')
     })
   })
 
@@ -1571,12 +1793,17 @@ d('penpot_create_component / penpot_add_component_instance', () => {
       const instanceShape = snapshot.data.pagesIndex[pageId]!.objects[instance.instanceRootId] as {
         shapeRef: string
         componentId: string
+        componentRoot?: boolean
+        mainInstance?: boolean
         x: number
       }
       expect(mainShape.componentRoot).toBe(true)
       expect(mainShape.mainInstance).toBe(true)
       expect(instanceShape.shapeRef).toBe(created.mainInstanceId)
       expect(instanceShape.componentId).toBe(created.componentId)
+      // A copy placed on its own is a component root, as Penpot's editor makes it, and never a main.
+      expect(instanceShape.componentRoot).toBe(true)
+      expect(instanceShape.mainInstance).toBeUndefined()
       expect(instanceShape.x).toBe(300)
       expect(snapshot.data.components?.[created.componentId]).toBeDefined()
     })
@@ -1698,12 +1925,18 @@ d('penpot_add_variant', () => {
             properties: [{ name: 'Style', value: 'Default' }],
             shapes: [{ type: 'rect', name: 'Tag', x: 0, y: 0, width: 80, height: 24, fillColor: '#AAAAAA', fillOpacity: 1 }],
           },
+          {
+            name: 'Muted',
+            properties: [{ name: 'Style', value: 'Muted' }],
+            shapes: [{ type: 'rect', name: 'Tag', x: 200, y: 0, width: 80, height: 24, fillColor: '#DDDDDD', fillOpacity: 1 }],
+          },
         ],
       })) as { containerId: string; variantId: string; variants: Array<{ componentId: string; mainInstanceId: string }> }
 
-      expect(created.variants).toHaveLength(1)
+      // The schema asks for at least two variants to make a group.
+      expect(created.variants).toHaveLength(2)
 
-      // Now append a second variant.
+      // Now append a third variant.
       const addResult = (await callTool(addVariant, client, {
         fileId,
         pageId,
@@ -1720,13 +1953,13 @@ d('penpot_add_variant', () => {
       expect(typeof addResult.mainInstanceId).toBe('string')
 
       const snapshot = await client.getFile(fileId)
-      // Container now has 2 variant roots.
+      // Container now has 3 variant roots.
       const container = snapshot.data.pagesIndex[pageId]!.objects[created.containerId] as {
         shapes: string[]
         isVariantContainer: boolean
         variantId: string
       }
-      expect(container.shapes).toHaveLength(2)
+      expect(container.shapes).toHaveLength(3)
       expect(container.isVariantContainer).toBe(true)
       expect(container.variantId).toBe(created.containerId)
 
@@ -1901,7 +2134,7 @@ d('rich text paragraphs', () => {
                 fontFamily: 'sourcesanspro',
                 fontSize: '18',
                 fontWeight: '700',
-                ranges: [{ characters: 'Heading' }],
+                ranges: [{ text: 'Heading' }],
               },
               {
                 textAlign: 'left',
@@ -1909,8 +2142,8 @@ d('rich text paragraphs', () => {
                 fontSize: '14',
                 fontWeight: '400',
                 ranges: [
-                  { characters: 'Normal ' },
-                  { characters: 'bold', fontWeight: '700' },
+                  { text: 'Normal ' },
+                  { text: 'bold', fontWeight: '700' },
                 ],
               },
             ],
@@ -1962,8 +2195,8 @@ d('rich text paragraphs', () => {
             width: 200,
             height: 80,
             paragraphs: [
-              { textAlign: 'left', ranges: [{ characters: 'First paragraph' }] },
-              { textAlign: 'right', ranges: [{ characters: 'Second paragraph' }] },
+              { textAlign: 'left', ranges: [{ text: 'First paragraph' }] },
+              { textAlign: 'right', ranges: [{ text: 'Second paragraph' }] },
             ],
           },
         ],
@@ -1986,6 +2219,268 @@ d('rich text paragraphs', () => {
       // Both paragraphs are still there.
       const paragraphs = shape.content.children[0]?.children ?? []
       expect(paragraphs.length).toBe(2)
+    })
+  })
+})
+
+d('structural edits at the top level of a page', () => {
+  it('reorder, group, ungroup, batch reorder and checkpoint restore keep the tree sound', async () => {
+    await withScratchProject('structure-top-level', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      const call = (name: string, input: Record<string, unknown>) =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      type Obj = { name: string; shapes?: string[]; parentId?: string; growType?: string }
+      const read = async () => (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects as unknown as Record<string, Obj>
+      const ROOT = '00000000-0000-0000-0000-000000000000'
+      // The root frame's children by name. An exact match also proves the root never lists itself,
+      // which is what re-adding it through add-obj used to cause.
+      const top = (o: Record<string, Obj>) => o[ROOT]!.shapes!.map((id) => (id === ROOT ? 'ROOT' : o[id]?.name ?? 'missing'))
+
+      const created = (await call('penpot_add_shapes', {
+        shapes: [
+          { type: 'rect', name: 'A', x: 0, y: 0, width: 30, height: 30 },
+          { type: 'rect', name: 'B', x: 40, y: 0, width: 30, height: 30 },
+          { type: 'text', name: 'T', x: 80, y: 0, width: 80, height: 20, characters: 'grow', growType: 'auto-height' },
+        ],
+      })) as { shapeIds: string[] }
+      const [a, b, t] = created.shapeIds as [string, string, string]
+
+      await call('penpot_reorder_shapes', { shapeId: a, action: 'front' })
+      expect(top(await read())).toEqual(['B', 'T', 'A'])
+
+      const { groupId } = (await call('penpot_group_shapes', { shapeIds: [t, b], name: 'G' })) as { groupId: string }
+      let o = await read()
+      expect(top(o)).toEqual(['G', 'A'])
+      expect(o[groupId]!.shapes).toEqual([b, t])
+      expect(o[b]!.parentId).toBe(groupId)
+      // Grouping moves the text rather than re-adding it, so it keeps its grow mode.
+      expect(o[t]!.growType).toBe('auto-height')
+
+      await call('penpot_ungroup_shapes', { groupId })
+      o = await read()
+      expect(top(o)).toEqual(['B', 'T', 'A'])
+      expect(o[groupId]).toBeUndefined()
+      expect(o[b]!.parentId).toBe(ROOT)
+      expect(o[t]!.growType).toBe('auto-height')
+
+      await call('penpot_batch', {
+        ops: [
+          { op: 'create', shape: { type: 'rect', name: 'C', x: 0, y: 50, width: 10, height: 10 } },
+          { op: 'reorder', shapeId: a, action: 'back' },
+        ],
+      })
+      expect(top(await read())).toEqual(['A', 'B', 'T', 'C'])
+
+      const { checkpointId } = (await call('penpot_checkpoint', {})) as { checkpointId: string }
+      await call('penpot_delete_shapes', { shapeIds: [b] })
+      await call('penpot_reorder_shapes', { shapeId: a, action: 'front' })
+      await callTool(tools.find((x) => x.name === 'penpot_restore_checkpoint')!, client, { checkpointId })
+      o = await read()
+      expect(top(o)).toEqual(['A', 'B', 'T', 'C'])
+      expect(o[t]!.growType).toBe('auto-height')
+    })
+  })
+})
+
+d('colours, text styles and moving', () => {
+  it('links a text to a style by id, lists and swaps a board\'s colours, and moves the board with its contents', async () => {
+    await withScratchProject('colors-styles-move', async ({ client, fileId, pageId }) => {
+      const tools = [...contentTools(TEST_TOKENS_PATH), ...colorTools(TEST_TOKENS_PATH)]
+      const call = (name: string, input: Record<string, unknown>) =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async () => (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects as unknown as Record<string, any>
+
+      // A text style in the file, as Penpot's own "add typography" writes one.
+      const styleId = crypto.randomUUID()
+      const file = await client.getFile(fileId)
+      await client.updateFile(fileId, file.revn, file.vern, [
+        {
+          type: 'add-typography',
+          typography: {
+            id: styleId, name: 'Heading', path: '',
+            'font-id': 'sourcesanspro', 'font-family': 'sourcesanspro', 'font-variant-id': 'regular',
+            'font-size': '24', 'font-weight': '400', 'font-style': 'normal',
+            'line-height': '1.3', 'letter-spacing': '0', 'text-transform': 'none',
+          },
+        } as never,
+      ])
+
+      const listed = (await callTool(tools.find((t) => t.name === 'penpot_list_text_styles')!, client, { fileId })) as {
+        textStyles: Array<{ typographyRefId: string; name: string; fontSize: string }>
+      }
+      expect(listed.textStyles).toContainEqual(expect.objectContaining({ typographyRefId: styleId, name: 'Heading', fontSize: '24' }))
+
+      const board = crypto.randomUUID()
+      const created = (await call('penpot_add_shapes', {
+        shapes: [
+          { type: 'frame', id: board, name: 'Board', x: 0, y: 0, width: 300, height: 200, fillColor: '#FFFFFF' },
+          { type: 'rect', name: 'Card', x: 10, y: 10, width: 100, height: 50, parentId: board, frameId: board, fillColor: '#FFFFFF', stroke: { color: '#101828', width: 1 } },
+          { type: 'text', name: 'Title', x: 10, y: 80, width: 200, height: 30, parentId: board, frameId: board, characters: 'Strip Bay', typographyRefId: styleId, fillColor: '#101828' },
+          { type: 'rect', name: 'Outside', x: 400, y: 0, width: 50, height: 50, fillColor: '#101828' },
+        ],
+      })) as { shapeIds: string[] }
+      const [, card, title, outside] = created.shapeIds as [string, string, string, string]
+
+      let o = await read()
+      const run = () => o[title].content.children[0].children[0].children[0]
+      // The one id was enough: the style's values are on the text.
+      expect(run()).toMatchObject({ text: 'Strip Bay', typographyRefId: styleId, typographyRefFile: fileId, fontSize: '24', lineHeight: '1.3', fontId: 'sourcesanspro' })
+
+      const palette = (await call('penpot_list_colors', { shapeIds: [board] })) as { colors: Array<{ color: string; total: number }>; shapesScanned: number }
+      expect(palette.shapesScanned).toBe(3)
+      expect(palette.colors.map((c) => c.color).sort()).toEqual(['#101828', '#ffffff'])
+
+      const swapped = (await call('penpot_replace_colors', {
+        shapeIds: [board],
+        replacements: [{ from: '#FFFFFF', to: '#0C111D' }, { from: '#101828', to: '#F9FAFB' }],
+      })) as { changedShapeCount: number }
+      expect(swapped.changedShapeCount).toBe(3)
+      o = await read()
+      const hex = (value: string) => value.toLowerCase()
+      expect(hex(o[board].fills[0].fillColor)).toBe('#0c111d')
+      expect(hex(o[card].fills[0].fillColor)).toBe('#0c111d')
+      expect(hex(o[card].strokes[0].strokeColor)).toBe('#f9fafb')
+      expect(hex(run().fills[0].fillColor)).toBe('#f9fafb')
+      expect(run().typographyRefId).toBe(styleId)
+      // Outside the board: untouched. The board still holds its children.
+      expect(hex(o[outside].fills[0].fillColor)).toBe('#101828')
+      expect(o[board].shapes).toEqual([card, title])
+
+      await call('penpot_move_shapes', { shapeIds: [board], dx: 500, dy: 20 })
+      o = await read()
+      expect(o[board]).toMatchObject({ x: 500, y: 20, shapes: [card, title] })
+      expect(o[card]).toMatchObject({ x: 510, y: 30, parentId: board })
+      expect(o[title]).toMatchObject({ x: 510, y: 100 })
+      expect(o[outside].x).toBe(400)
+    })
+  })
+
+  it('unapplies a Penpot token from an attribute that is then set by hand', async () => {
+    await withScratchProject('unapply-token', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      const call = (name: string, input: Record<string, unknown>) =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async (id: string) => ((await client.getFile(fileId)).data.pagesIndex[pageId]!.objects as unknown as Record<string, any>)[id]
+
+      const created = (await call('penpot_add_shapes', {
+        shapes: [{ type: 'rect', name: 'Bound', x: 0, y: 0, width: 50, height: 50, fillColor: '#101828', r1: 8 }],
+      })) as { shapeIds: string[] }
+      const id = created.shapeIds[0]!
+
+      // Bind two attributes to tokens the way Penpot stores it: names in the shape's applied-tokens.
+      const file = await client.getFile(fileId)
+      const shape = file.data.pagesIndex[pageId]!.objects[id] as Record<string, unknown>
+      await client.updateFile(fileId, file.revn, file.vern, [
+        { type: 'add-obj', id, 'page-id': pageId, 'parent-id': shape.parentId, 'frame-id': shape.frameId, obj: { ...shape, appliedTokens: { fill: 'sb.ink', r1: 'sb.radius.md' } } } as never,
+      ])
+      expect((await read(id)).appliedTokens).toEqual({ fill: 'sb.ink', r1: 'sb.radius.md' })
+
+      await call('penpot_update_shapes', { patches: [{ shapeId: id, fillColor: '#F9FAFB' }] })
+      const after = await read(id)
+      expect(after.fills[0].fillColor.toLowerCase()).toBe('#f9fafb')
+      expect(after.appliedTokens).toEqual({ r1: 'sb.radius.md' })
+    })
+  })
+})
+
+d('boards, aligned text, growing text and writes made together', () => {
+  it('puts a board\'s new child in the board, aligns text in a box, regrows it, and queues parallel writes', async () => {
+    await withScratchProject('boards-text-queue', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      const call = (name: string, input: Record<string, unknown>) =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = async () => (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects as unknown as Record<string, any>
+
+      const board = crypto.randomUUID()
+      const made = (await call('penpot_add_shapes', {
+        shapes: [
+          { type: 'frame', id: board, name: 'Board', x: 0, y: 0, width: 300, height: 220, fillColor: '#FFFFFF' },
+          // No frameId on either child: it follows from the parent.
+          { type: 'rect', name: 'Child', x: 20, y: 170, width: 60, height: 30, parentId: board, fillColor: '#7AA2FF' },
+          { type: 'text', name: 'Grow', x: 20, y: 20, width: 200, height: 20, parentId: board, characters: 'Short', fontSize: '16', textAlign: 'center' },
+        ],
+      })) as { shapeIds: string[] }
+      const [, child, grow] = made.shapeIds as [string, string, string]
+
+      let o = await read()
+      expect(o[child].frameId).toBe(board)
+      expect(o[board].shapes).toEqual([child, grow])
+      // Centred, so it keeps the 200 it was given to centre in rather than hugging its text.
+      expect(o[grow].growType).toBe('auto-height')
+      expect(o[grow].content.children[0].children[0].textAlign).toBe('center')
+
+      const updated = (await call('penpot_update_shapes', {
+        patches: [{ shapeId: grow, characters: 'A much longer sentence that has to wrap onto several lines inside a box two hundred wide.' }],
+      })) as { notResized?: unknown[] }
+      o = await read()
+      expect(o[grow].width).toBe(200)
+      // Measuring needs Inter from Google Fonts; without it the change is still written, unresized, and says so.
+      if (!updated.notResized) {
+        expect(o[grow].height).toBeGreaterThanOrEqual(57) // three lines or more at 16px × 1.2
+        expect(o[grow].selrect.height).toBe(o[grow].height)
+      }
+
+      // Three writes started together, as an agent making parallel tool calls does. The server
+      // queues calls per file (file-lock.ts); unqueued, the later ones report the earlier ones
+      // as another session's writes.
+      const add = (name: string) => () => call('penpot_add_shapes', { shapes: [{ type: 'rect', name, x: 0, y: 300, width: 10, height: 10 }] })
+      await Promise.all(['q1', 'q2', 'q3'].map((name) => withFileLock(fileId, add(name))))
+      const names = Object.values(await read()).map((shape) => shape.name)
+      expect(names).toEqual(expect.arrayContaining(['q1', 'q2', 'q3']))
+    })
+  })
+})
+
+d('text styles survive headless edits', () => {
+  it('recolours a text and keeps its font ids through update, replace and clone', async () => {
+    await withScratchProject('text-style-preserve', async ({ client, fileId, pageId }) => {
+      const tools = contentTools(TEST_TOKENS_PATH)
+      const call = (name: string, input: Record<string, unknown>) =>
+        callTool(tools.find((t) => t.name === name)!, client, { fileId, pageId, ...input })
+
+      const created = (await call('penpot_add_shapes', {
+        shapes: [
+          {
+            type: 'text',
+            name: 'Styled',
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 40,
+            characters: 'Strip Bay',
+            fontFamily: 'sourcesanspro',
+            fontId: 'sourcesanspro',
+            fontVariantId: 'regular',
+            fillColor: '#101828',
+          },
+        ],
+      })) as { shapeIds: string[] }
+      const shapeId = created.shapeIds[0]!
+
+      // Three more writes, each straight after a read with nobody else in the file: none may
+      // raise a stale-write error (Penpot echoes each write's own change-set back as "lagged").
+      await call('penpot_update_shapes', { patches: [{ shapeId, fillColor: '#F9FAFB' }] })
+      await call('penpot_replace_text', { search: 'Bay', replacement: 'Yard' })
+      const cloned = (await call('penpot_clone_shapes', { shapeIds: [shapeId], dx: 300 })) as { clonedRootIds: string[] }
+
+      type Fills = Array<{ fillColor: string }>
+      type Run = { text: string; fontId?: string; fontVariantId?: string; fills: Fills }
+      const objects = (await client.getFile(fileId)).data.pagesIndex[pageId]!.objects
+      for (const id of [shapeId, cloned.clonedRootIds[0]!]) {
+        const shape = objects[id] as unknown as {
+          fills: Fills
+          content: { children: Array<{ children: Array<{ children: Run[] }> }> }
+        }
+        const run = shape.content.children[0]!.children[0]!.children[0]!
+        expect(run.text).toBe('Strip Yard')
+        expect(run.fontId).toBe('sourcesanspro')
+        expect(run.fontVariantId).toBe('regular')
+        expect(run.fills[0]!.fillColor.toLowerCase()).toBe('#f9fafb')
+        expect(shape.fills[0]!.fillColor.toLowerCase()).toBe('#f9fafb')
+      }
     })
   })
 })
@@ -2227,9 +2722,9 @@ d('penpot_upload_media', () => {
   // Uses the dataBase64 source with a minimal 1×1 white PNG so no external
   // URL or local file path is needed — the MCP server sends the decoded bytes
   // directly to Penpot's create-file-media-object RPC.
+  // A valid 1x1 RGBA PNG (the previous fixture had a bad IDAT checksum and Penpot rejected it).
   const TINY_PNG_BASE64 =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQ' +
-    'AABjkB6QAAAABJRU5ErkJggg=='
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoWvT/PwAG0AMbSoFKQQAAAABJRU5ErkJggg=='
 
   it('uploads base64 image bytes and returns a media object with id/width/height/mtype', async () => {
     await withScratchProject('upload-media-base64', async ({ client, fileId }) => {

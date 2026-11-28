@@ -22,6 +22,7 @@ export type TransitValue =
   | TransitUuid
   | TransitValue[]
   | Map<string, TransitValue>
+  | { [key: string]: TransitValue }
 
 export class TransitKeyword {
   constructor(public readonly name: string) {}
@@ -43,10 +44,14 @@ function encodeValue(value: TransitValue): unknown {
   if (value instanceof TransitKeyword) return `~:${value.name}`
   if (value instanceof TransitUuid) return `~u${value.value}`
   if (Array.isArray(value)) return value.map(encodeValue)
-  if (value instanceof Map) {
+  // A string that starts with one of transit's own marker characters is escaped with `~`.
+  if (typeof value === 'string') return /^[~^`]/.test(value) ? `~${value}` : value
+  if (value !== null && typeof value === 'object') {
+    // Maps and plain objects both encode as a transit map with keyword keys; `undefined`
+    // entries are dropped, as JSON.stringify would drop them.
     const out: unknown[] = ['^ ']
-    for (const [k, v] of value) {
-      out.push(`~:${k}`, encodeValue(v))
+    for (const [k, v] of value instanceof Map ? value : Object.entries(value)) {
+      if (v !== undefined) out.push(`~:${k}`, encodeValue(v))
     }
     return out
   }
@@ -55,6 +60,5 @@ function encodeValue(value: TransitValue): unknown {
 
 /** Encodes a plain object as a transit+json map, treating every value as a TransitValue. */
 export function encodeMap(obj: Record<string, TransitValue>): string {
-  const map = new Map(Object.entries(obj))
-  return JSON.stringify(encodeValue(map))
+  return JSON.stringify(encodeValue(obj))
 }

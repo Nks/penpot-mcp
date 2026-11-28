@@ -104,6 +104,16 @@ describe('penpot_list_teams', () => {
 describe('penpot_list_projects', () => {
   const tool = getTool('penpot_list_projects')
 
+  it('leaves out projects sitting in Penpot\'s trash', async () => {
+    const client = makeMockClient()
+    ;(client.getProjects as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+      { id: 'live' },
+      { id: 'trashed', deletedAt: '2026-12-05T04:02:10.170Z' },
+      { id: 'never-deleted', deletedAt: null },
+    ])
+    await expect(tool.handler(client, { teamId: 'team-abc' })).resolves.toEqual([{ id: 'live' }, { id: 'never-deleted', deletedAt: null }])
+  })
+
   it('handler calls client.getProjects with the given teamId', async () => {
     const client = makeMockClient()
     await tool.handler(client, { teamId: 'team-abc' })

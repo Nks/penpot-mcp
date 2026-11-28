@@ -242,99 +242,28 @@ export class PenpotExporterClient {
   }
 
   /**
-   * Exports multiple shapes in a single request to the Penpot exporter,
-   * returning one ExportResult per spec in the same order.
+   * Exports several shapes, returning one ExportResult per spec in the same order.
+   *
+   * One export request per shape, a few at a time. Asked for several exports in one request,
+   * Penpot's exporter answers with a single zip archive of them (`application/zip`, verified
+   * live), not one resource each; a request for one shape comes back as that shape's file.
    */
-  async exportShapesBatch(
-    fileId: string,
-    specs: BatchExportSpec[],
-    retry: boolean = true,
-  ): Promise<ExportResult[]> {
+  async exportShapesBatch(fileId: string, specs: BatchExportSpec[]): Promise<ExportResult[]> {
     if (specs.length === 0) return []
+    // Log in once up front rather than once per worker.
+    await this.ensureSession()
 
-    const { cookie, profileId } = await this.ensureSession()
-
-    const body = encodeMap({
-      cmd: kw('export-shapes'),
-      wait: true,
-      'profile-id': uuid(profileId),
-      exports: specs.map(
-        (spec) =>
-          new Map<string, any>([
-            ['page-id', uuid(spec.pageId)],
-            ['file-id', uuid(fileId)],
-            ['object-id', uuid(spec.shapeId)],
-            ['type', kw(spec.format)],
-            ['scale', spec.scale],
-            ['suffix', ''],
-            ['name', spec.name],
-          ]),
-      ),
-    })
-
-    const res = await fetch(`${this.baseUrl}/api/export`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/transit+json',
-        Accept: 'application/transit+json',
-        Cookie: `auth-token=${cookie}`,
-      },
-      body,
-    })
-
-    const text = await res.text()
-
-    if ((res.status === 401 || res.status === 403) && retry) {
-      if (this.auth.mode === 'password' || this.auth.mode === 'oidc') {
-        this.authCookie = undefined
-        this.profileId = undefined
-        return this.exportShapesBatch(fileId, specs, false)
-      } else {
-        throw new PenpotExporterError(
-          'export',
-          res.status,
-          'The PENPOT_AUTH_TOKEN_COOKIE session has expired. ' +
-            'Obtain a fresh auth-token cookie by completing the OIDC/SSO login in your browser ' +
-            '(DevTools → Application → Cookies → auth-token), update PENPOT_AUTH_TOKEN_COOKIE ' +
-            'with the new value, and restart the MCP server.',
-        )
+    const results = new Array<ExportResult>(specs.length)
+    let next = 0
+    const worker = async () => {
+      while (next < specs.length) {
+        const i = next++
+        const spec = specs[i]!
+        results[i] = await this.exportShape(fileId, spec.pageId, spec.shapeId, spec.format, spec.scale, spec.name)
       }
     }
-
-    if (res.status < 200 || res.status >= 300) {
-      throw new PenpotExporterError('export', res.status, text)
-    }
-
-    // Parse all result entries from the transit+json response.
-    // Each export result appears as a transit map containing :uri, :mtype, :filename keys;
-    // matchAll extracts them all in document order, which matches the exports array order.
-    const uris = [...text.matchAll(/"~:uri":\{"~#uri":"([^"]+)"\}/g)].map((m) => m[1]!)
-    const mtypes = [...text.matchAll(/"~:mtype":"([^"]+)"/g)].map((m) => m[1]!)
-    const filenameMatches = [...text.matchAll(/"~:filename":"([^"]+)"/g)].map((m) => m[1])
-
-    if (uris.length !== specs.length) {
-      throw new PenpotExporterError(
-        'export',
-        res.status,
-        `Expected ${specs.length} export result(s) but got ${uris.length} URI(s) in response`,
-      )
-    }
-
-    return Promise.all(
-      uris.map(async (uri, i) => {
-        const assetRes = await fetch(uri, {
-          headers: { Cookie: `auth-token=${cookie}` },
-        })
-        if (assetRes.status < 200 || assetRes.status >= 300) {
-          throw new PenpotExporterError('download', assetRes.status, await assetRes.text())
-        }
-        const arrayBuffer = await assetRes.arrayBuffer()
-        return {
-          data: Buffer.from(arrayBuffer),
-          mimeType: mtypes[i] ?? `image/${specs[i]!.format}`,
-          filename: filenameMatches[i] ?? `${specs[i]!.name}.${specs[i]!.format}`,
-        } satisfies ExportResult
-      }),
-    )
+    // ponytail: fixed at 4 at a time; make it configurable if an exporter turns out to cope with more or fewer.
+    await Promise.all(Array.from({ length: Math.min(4, specs.length) }, worker))
+    return results
   }
 }

@@ -20,23 +20,85 @@ another project.
   (`shadows`, either an inline `{ style, color, offsetX, offsetY, blur,
   spread, opacity }` object or `{ "token": "name" }`). Shapes may be rotated
   via an optional `rotation` field (degrees, clockwise, about the shape's
-  center).
+  center). A text — or one of its `paragraphs`/`ranges` — uses a text style
+  when given the style's `typographyRefId` (plus `typographyRefFile` for a
+  style in a linked library): the style's font, size, weight, line height,
+  letter spacing and case are filled in, and a value you pass yourself wins.
+  `penpot_list_text_styles` lists a file's text styles and its libraries',
+  with the id pair for each. `fontId`/`fontVariantId` name a Penpot font
+  directly.
 - Shape editing: `penpot_update_shapes` changes an existing shape in place
   by id — position, size, rotation, name, fill, stroke, shadows, corner
   radii, or (for text) content/font. Only the fields you pass are touched;
   everything else (children, component/variant tags, layout) is left as-is.
+  On a text, `fillColor`/`fills` recolour the text itself (every paragraph
+  and run) and the text keeps its text-style link and font ids; patching
+  `fontFamily`/`fontSize`/`fontWeight` detaches the text style, as editing
+  the font in Penpot's editor does.
   `clearStroke`/`clearShadows` remove strokes/shadows entirely. Geometry
   changes automatically recompute the shape's selection box and transform,
   so a partial edit (e.g. just `width`) can't desync from the rest of the
   shape's geometry. Layout/layoutItem aren't editable this way — only
   settable at creation time via `penpot_add_shapes`.
+- Moving: `penpot_move_shapes` moves shapes by `dx`/`dy`, each with
+  everything inside it. Setting `x`/`y` with `penpot_update_shapes` moves
+  only that one shape and leaves a board's or group's children behind.
+- Colours in bulk: `penpot_list_colors` lists the distinct colours used on
+  a page, or under given shapes (one screen's board, say), with how often
+  each is a fill, stroke, shadow or text colour. `penpot_replace_colors`
+  swaps colours across the same scope in one call — every fill (gradient
+  stops included), stroke, shadow and text colour equal to a `from` colour
+  becomes its `to` colour (hex or `{ "token": "name" }`). Made for turning
+  a copy of a light screen dark without reading its thousand shapes back.
+- Prototypes: any shape can carry `interactions` — what Penpot's viewer
+  does when the shape is clicked, hovered, and so on — set at creation
+  (`penpot_add_shapes`, a `penpot_batch` create) or on an existing shape
+  (`penpot_update_shapes`, a batch update, where `interactions` replaces
+  the shape's list and `clearInteractions: true` empties it). Each takes
+  Penpot's own fields in camelCase:
+
+  | field | values | applies to |
+  |---|---|---|
+  | `eventType` | `click` (default), `mouse-enter`, `mouse-leave`, `mouse-press`, `mouse-over`, `after-delay` (boards only) | all |
+  | `actionType` | `navigate` (default), `open-overlay`, `toggle-overlay`, `close-overlay`, `prev-screen`, `open-url` | all |
+  | `destinationId` | a board at the top level of the same page | `navigate`, overlays (optional for `close-overlay`) |
+  | `delay` | milliseconds, default 600 | `after-delay` |
+  | `preserveScroll` | boolean | `navigate` |
+  | `overlayPosType` | `center` (default), `manual`, `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, `bottom-right` | `open-overlay`, `toggle-overlay` |
+  | `overlayPosition` | `{ x, y }` from the top-left of the shape's board; makes the placing `manual` | `open-overlay`, `toggle-overlay` |
+  | `positionRelativeTo`, `closeClickOutside`, `backgroundOverlay` | shape id, boolean, boolean | `open-overlay`, `toggle-overlay` |
+  | `url` | an http(s) address | `open-url` |
+  | `animation` | `{ animationType: dissolve \| slide \| push, duration, easing, direction, way, offsetEffect }` | `navigate`, overlays (`push`: `navigate` only) |
+
+  `{ "destinationId": "<board>" }` alone is "on click, go to that board".
+  A hover is a `mouse-enter` / `mouse-leave` pair. A link that the viewer
+  could not play is refused and nothing is written: a destination that is
+  not a top-level board of the page, a shape linking to itself or to its
+  own board, `after-delay` on anything but a board. A field that does not
+  apply to the action is left out rather than refused, so a list read back
+  from a shape can be written again as it is.
+  `penpot_set_flow` makes or renames a flow — a named board the viewer
+  starts from — `penpot_delete_flow` removes one, and `penpot_list_flows`
+  lists a page's flows with the address the viewer plays each at.
+  `penpot_find_shapes { hasInteractions: true }` lists a page's whole
+  wiring, and `penpot_get_shape` returns a shape's links, both in the form
+  the tools take them, with the destination board's name added.
+  `penpot_clone_shapes` points a copied link at the copy of its board when
+  both are cloned in one call, and lists the links that still lead outside
+  the call as `externalLinks`. `penpot_delete_shapes` removes the flow
+  that started on a deleted board and the links that led to it, as
+  Penpot's editor does.
+  The viewer lists every board as a screen unless the board is hidden
+  from it, so a board made inside another board is hidden from it
+  (`hideInViewer`, settable on a board at creation and by
+  `penpot_update_shapes`), as in Penpot's editor.
 - Shape deletion: `penpot_delete_shapes` removes one or more existing
   shapes from a page by id. Deleting a frame or group also removes its
   children, matching Penpot's own delete behavior.
 - Shape grouping: `penpot_group_shapes` wraps one or more sibling shapes into
   a new group (Ctrl+G equivalent) — all shapes must share the same parent.
   The group is inserted at the topmost selected shape's z-order position and
-  its bounding box is computed from the children's rotation-aware `selrect`s.
+  its bounding box is computed from the children's corner `points`, so it is rotation-aware.
   `penpot_ungroup_shapes` dissolves a group (Ctrl+Shift+G equivalent):
   children are reparented to the group's former parent at the group's
   z-order slot, then the group is deleted.
@@ -46,7 +108,19 @@ another project.
   component instance. Optional `dx`/`dy` offset each clone from its source
   (defaults to no offset, stacked directly on top of the original); optional
   `parentId`/`frameId` reparent every cloned root instead of leaving it
-  alongside its source.
+  alongside its source. With `targetPageId` the copies go onto another
+  page of the same file: at its top level, or under `parentId`, which is
+  then a shape of that page, and at the same coordinates plus `dx`/`dy`.
+  Links between boards copied in the same call lead to the copies; links
+  to boards left behind are taken off and listed under `droppedLinks`.
+  Flows are not copied. Components, on any page: the clone of a copy of
+  a component is another copy of it, and the clone of a component's main
+  — on its own or inside a cloned board — is a copy of that component
+  too, never a second main. A cloned set of variants is a plain board
+  holding a copy of each variant. A copy nested inside another copy and
+  cloned out of it becomes a copy standing on its own, linked to its own
+  component; a shape that is only a part of a copy, cloned on its own,
+  becomes a plain shape. A cloned grid board's cells hold the clones.
 - Shape stacking order: `penpot_reorder_shapes` changes a shape's z-order
   among its siblings, matching Penpot's own "Bring to front" / "Send to
   back" / "Forward" / "Backward" UI actions. `action` is `front`/`back`
@@ -59,8 +133,8 @@ another project.
   and `penpot_distribute_shapes` spreads three or more shapes so the gaps
   between them are equal (`horizontal`/`vertical`) — matching Penpot's own
   one-click align/distribute actions, instead of the agent computing pixel
-  positions itself. Both work on each shape's visible bounding box (its
-  `selrect`), so rotated shapes line up by their rendered bounds; align never
+  positions itself. Both work on each shape's visible bounding box (around
+  its corner `points`), so rotated shapes line up by their rendered bounds; align never
   moves the group as a whole, and distribute leaves the two outermost shapes
   fixed. Aligning or distributing a frame/group carries its whole child
   subtree along by the same offset.
@@ -123,7 +197,10 @@ another project.
   becomes the root. `penpot_add_component_instance` then places a full
   copy of that tree elsewhere on a page, linked back to the main instance
   via Penpot's `shape-ref` so it's recognized as a proper component copy —
-  reusable any number of times.
+  reusable any number of times. Placed on its own the copy is a component
+  root; placed inside another component (`parentId` in its main or in a
+  copy of it) it is a nested copy of that component, and a component
+  nested in the main is a nested copy in the placed copy as well.
 - Variants: `penpot_create_variant_group` groups two or more components
   (built the same way as `penpot_create_component`, one per variant) into a
   single container tagged with shared property axes (e.g. a "Button" with
@@ -411,7 +488,13 @@ Two suites, split because they need very different things:
   also lives in this suite despite not needing Penpot credentials — it
   makes a real call to the public Google Fonts CDN, which the unit suite's
   "no network" rule excludes; it skips itself if that network call fails
-  rather than needing `PENPOT_ACCESS_TOKEN`.
+  rather than needing `PENPOT_ACCESS_TOKEN`. `export.test.ts` renders
+  shapes through Penpot's exporter and also needs `PENPOT_LOGIN_EMAIL`/
+  `PENPOT_LOGIN_PASSWORD`; it skips itself without them. `prototype.test.ts`
+  checks links and flows against what Penpot stores and what its viewer
+  loads. Penpot keeps a
+  deleted project in its trash for a week, so the scratch projects stay
+  listed there, marked deleted, until Penpot purges them.
 
 This split matters because Penpot's RPC schema accepting a change is not
 the same as Penpot's editor correctly rendering or recognizing it — the
@@ -449,6 +532,104 @@ register the server with a `PENPOT_TOKENS_PATH` pointing at it.
   (normal/italic) for the same weight, the "normal" style is preferred; if
   your use-case requires a specific non-normal style for measurement, this
   is not yet controllable via the tool's input parameters.
+- A `{ "token": "name" }` colour is linked to Penpot's own design token of
+  that name only when the file has one and, under the file's active theme,
+  it has the very colour the local token file gives for that name. Any
+  other token colour is written plain. So a file whose light and dark sets
+  share token names, with the Light theme active, can link the light
+  colours and not the dark ones: Penpot shows a linked shape in the active
+  theme's colour, and would put that colour back over a dark one the next
+  time it re-applies its tokens. A dark copy of a screen in such a file is
+  plain colours by necessity; the token-linked way to see a screen dark is
+  to switch the file's theme. Only fill and stroke colour are linked, not
+  spacing, radius or shadow tokens.
+- Regrowing a text after its words change measures it with the first run's
+  font, fetched from Google Fonts or the team's fonts. Mixed fonts, text
+  transforms and ligatures are not accounted for, and a font found in
+  neither place leaves the text its old size (the tool result lists it
+  under `notResized`).
+- SVG export fails for any shape containing a text that Penpot's editor has
+  not laid out — one created through this server, or one whose characters,
+  font or box were changed through it — until the file has been opened in
+  Penpot. Penpot's SVG exporter builds each text from the glyph layout the
+  editor stores on the shape (`position-data`); without it the exporter
+  waits 30 seconds for an element current Penpot no longer renders and
+  returns HTTP 500. PNG and PDF export of the same shape work. Moving,
+  cloning and recolouring a text keep its layout data, so they do not
+  cause this. Whether opening the file is enough to restore SVG export has
+  not been tested.
+- Shapes written by versions up to 0.3.0 can carry geometry Penpot reads
+  differently from how it was meant. A rotated shape has its rotated
+  bounding box as `selrect` and a pivot offset in its `transform`, so it
+  renders displaced and changes size when Penpot next transforms it. A
+  clone or component instance placed with an offset has that offset in
+  its `transform` and renders that far from where it sits, and any path
+  in it still has the source's coordinates. Moving such a shape with a
+  current version clears the offset from the `transform`; it cannot bring
+  back path coordinates or a correct `selrect`. Delete those shapes and
+  make them again.
+- An edit to a shape inside a component copy is not recorded as an override
+  (Penpot's `touched` flags are not set), so a later sync from the main
+  component can undo it. Recolour the main component, or detach the copy.
+- `penpot_batch` with a reorder op, and `penpot_restore_checkpoint`, send
+  two `update-file` requests rather than one: Penpot's own
+  `reorder-children` only works sent as transit, and the rest goes as JSON.
+  If the second request fails the first has already been applied.
+- Versions up to 0.3.0 re-added the root frame through `add-obj` when
+  reordering, grouping, ungrouping or restoring a checkpoint at the top
+  level of a page, which made the root frame list itself among its own
+  children. That no longer happens, but a page it already happened to is
+  not repaired.
+- Prototypes are checked against the data Penpot stores and the bundle
+  its viewer loads (`get-view-only-bundle`), not by clicking through the
+  viewer in a browser.
+- A link's destination must be a board at the top level of its page.
+  Penpot's editor also offers boards inside boards; the viewer looks a
+  destination up among its screens and shows its first screen when the
+  board is not one of them, so those are refused here.
+- `interactions` on `penpot_update_shapes` replaces the shape's list. To
+  add a link to a shape that has some, pass the existing ones — as
+  `penpot_get_shape` returns them — along with the new one.
+- A board made inside another board by a version up to 0.3.0 is not hidden
+  from the viewer, which then lists it as a screen of its own.
+  `penpot_list_flows` names such boards under
+  `nestedBoardsShownAsScreens`; hide them with `penpot_update_shapes`
+  (`hideInViewer: true`).
+- A checkpoint holds a page's shapes, links included, but not its flows:
+  restoring one neither brings back a flow deleted since nor removes one
+  made since.
+- There is no tool for a public share link to a prototype; the viewer
+  address the flow tools return needs a Penpot login. Fixing a shape in
+  place while its board scrolls (`fixed-scroll`) is not settable either.
+- A copy of a component keeps its main component's links as they are,
+  leading to the same boards.
+- `penpot_clone_shapes` with `targetPageId` copies within one file only.
+- Nothing can be cloned into a board that holds a component's variants,
+  which is where the clone of a variant would land by default: such a
+  board takes variants only, and a clone is never one. Add a variant with
+  `penpot_add_variant`, or pass `parentId` to put the clone elsewhere.
+  Penpot's editor makes a new component out of a duplicated main; here
+  the clone is a copy of the same component.
+- A copy nested inside another copy and cloned out of it is relinked
+  to its own component by following the chain of mains it is linked
+  through. Where a main on the way was deleted the chain cannot be
+  followed and the link is left as it was. Where a main lives in a
+  library, that file is read; if Penpot refuses the read, the clone
+  fails with Penpot's error and nothing is written.
+- Versions up to 0.3.0 made component copies that Penpot's own rules do
+  not accept, and those are not repaired: a copy placed with
+  `penpot_add_component_instance` was not marked a component root and
+  lost the identity of any component nested in it, and the clone of a
+  component's main was a second shape tagged as that main. Deleting such
+  a clone in Penpot's editor deletes the component — remove it with
+  `penpot_delete_shapes` instead, which deletes the shape only.
+- A shape cloned into a board with a grid layout is not given a cell
+  of that grid, which Penpot's editor does; the same holds for a shape
+  added there with `penpot_add_shapes`.
+- Component copies are checked against the data Penpot stores, Penpot's
+  source and the copies already present in a real file — which carry
+  tags this server could not write before — not by opening them in
+  Penpot's editor.
 
 ## Possible future additions
 
@@ -478,7 +659,8 @@ Ideas for further reducing agent friction, roughly in priority order:
       through `add-obj` with a recomputed `shapes` array, the same mechanism
       `penpot_update_shapes` already uses; `reorder-children` may still work
       but wasn't worth the extra risk once the `add-obj` approach was
-      confirmed live. One live-only pitfall found along the way: fields like
+      confirmed live. Correction: that approach breaks for top-level shapes
+      and is gone — see "Structural edits use Penpot's own changes" below. One live-only pitfall found along the way: fields like
       `transformInverse`/`hideFillOnExport` on the object returned by
       `get-file` are real required fields, not stale camelCase duplicates —
       they must be renamed to their kebab-case form when round-tripped, not
@@ -521,7 +703,7 @@ Ideas for further reducing agent friction, roughly in priority order:
       this package doesn't. Without them, an agent has to compute pixel
       positions itself from `penpot_get_shape` results — exactly the kind
       of arithmetic LLMs get wrong. (Done — see above. Both operate on each
-      shape's `selrect` (its rotation-aware visible bounding box), so rotated
+      shape's visible bounding box (around its corner `points`), so rotated
       shapes line up by what's rendered; align never moves the group as a
       whole (its reference line comes from the shapes' own extent) and
       distribute leaves the two endpoints fixed. Aligning/distributing a
@@ -591,8 +773,9 @@ Ideas for further reducing agent friction, roughly in priority order:
       `penpot_list_pages` returns every page's id and name (in order) without
       pulling the full shape tree; `penpot_rename_page` renames a page in place;
       `penpot_delete_page` removes it (guards against deleting the last page of
-      a file). Both mutations go through `update-file` with `rename-page` /
-      `del-page` change types, the same single-round-trip path every other
+      a file). Both mutations go through `update-file` with `mod-page` /
+      `del-page` change types (Penpot has no `rename-page`; sending it was an
+      HTTP 400 until this was run live), the same single-round-trip path every other
       content tool uses.
 - [x] SSO/OIDC-only instance support for `penpot_export_shape` via
       `PENPOT_AUTH_TOKEN_COOKIE`. (Done — in addition to the existing
@@ -682,7 +865,7 @@ Ideas for further reducing agent friction, roughly in priority order:
       a `shapeIds` array of sibling shapes (all must share the same parent)
       and wraps them in a new group at the topmost selected shape's z-order
       position; the group's bounding box is the union of the children's
-      `selrect`s (rotation-aware bounds). `penpot_ungroup_shapes` takes a
+      corner `points` (rotation-aware bounds). `penpot_ungroup_shapes` takes a
       `groupId` and dissolves it: each child is reparented to the group's
       former parent at the group's z-order position (preserving relative
       child order) and the group shape is deleted. Both are implemented as
@@ -815,7 +998,14 @@ Ideas for further reducing agent friction, roughly in priority order:
       not both; `pageId` required for `shapeIds`; every `shapes` entry has a `pageId`
       either per-entry or via the top-level default) is done with `.refine()` on a
       separate `exportBatchInput` schema while `exportBatchBaseSchema` (the raw
-      `ZodObject`) is passed to the MCP SDK's `inputSchema` to preserve `.shape`.)
+      `ZodObject`) is passed to the MCP SDK's `inputSchema` to preserve `.shape`.
+      Correction: the single `POST /api/export` never worked for more than one
+      shape. Asked for several exports at once, Penpot's exporter answers with
+      one zip archive of them, not one resource each, so every multi-shape
+      call failed with "Expected 2 export result(s) but got 1 URI(s)" (found
+      on the first run with exporter credentials). `exportShapesBatch` now
+      sends one export request per shape, four at a time, after logging in
+      once. Covered live by `test/integration/export.test.ts`.)
 - [x] Stale-write detection via `revn` — every write tool
       (`penpot_update_shapes`/`penpot_batch`/`penpot_restore_checkpoint`/etc.)
       currently sends `update-file` blind, without checking the file's
@@ -845,7 +1035,14 @@ Ideas for further reducing agent friction, roughly in priority order:
       carries `laggedCount` (number of concurrent change-sets) and `result`
       (the full `update-file` response, including the new `revn`) so
       callers that need the new revision can read it from the error rather
-      than requiring an additional round trip.)
+      than requiring an additional round trip. Correction: `lagged` is every
+      change-set stored after the `revn` sent, the one the call itself just
+      wrote included — Penpot's `files_update.clj` says so in as many words
+      ("Every change stored after the incoming revision, this one included").
+      Treating any non-empty `lagged` as a conflict made every write report
+      "1 concurrent change-set(s)" whether or not anyone else had the file
+      open. `updateFile` now ignores entries carrying its own `session-id`
+      and counts only the others.)
 - [x] Version history / branching support — `penpot_list_file_snapshots` lists all named
       snapshots for a file (both user-created versions and system auto-backups);
       `penpot_create_file_snapshot` saves the current state as a named version (optional
@@ -862,6 +1059,209 @@ Ideas for further reducing agent friction, roughly in priority order:
       comparison without touching the live file. Wire format verified against
       `backend/src/app/rpc/commands/files_snapshot.clj` and
       `backend/src/app/features/file_snapshots.clj`.
+- [x] Text shapes keep their text styles through headless edits, and can be
+      recoloured — recolouring a text via `penpot_update_shapes` left it in
+      its old colour and stripped `typographyRefId`/`typographyRefFile`/
+      `fontId`/`fontVariantId` from its content, detaching it from the
+      design system's text styles. (Done — the cause was one thing:
+      `penpot_update_shapes` and `penpot_replace_text` rebuilt a text's
+      content tree through `text()` from `extractEditableFields`, which
+      only carries the attributes the builders model. Anything else was
+      dropped, and the rebuilt content took its fills from the old first
+      run, so a `fillColor`/`fills` patch never reached the text. Both tools
+      now edit the content tree `get-file` returned in place
+      (`mapTextNodes` in `shape-builders.ts`) and send the rest back as it
+      came. Penpot kebab-cases every key of a JSON request body
+      (`json/read-kebab-key` in its HTTP middleware), so the camelCase
+      content round-trips. A `characters` patch now keeps the first run's
+      style instead of falling back to Inter 14. Patching a font field
+      drops the text-style link, and a new family or weight also drops the
+      font ids. `restoreShapeAsAddObj` no longer deletes a text's
+      `growType`, which made `penpot_restore_checkpoint` reset it.
+      `penpot_clone_shapes` was not at fault: it copies content untouched.
+      New text can carry the link too — `typographyRefId`/
+      `typographyRefFile`/`fontId`/`fontVariantId` on a simple text, a
+      paragraph, or a range; key names from Penpot's `types/text.cljc`
+      `text-typography-attrs`/`text-font-attrs` and its OpenAPI spec. Unit
+      tests in `test/unit/text-style-preservation.test.ts`; the live check
+      is "text styles survive headless edits" in the integration suite.)
+- [x] Structural edits use Penpot's own changes — `penpot_reorder_shapes`,
+      `penpot_group_shapes`, `penpot_ungroup_shapes`, reorder ops in
+      `penpot_batch` and `penpot_restore_checkpoint` re-added a parent
+      through `add-obj` with a rewritten `shapes` array. (Done — run live,
+      that had two faults. `add-obj` appends the shape to its parent's
+      children, and the root frame is its own parent, so any top-level use
+      left the root frame listing itself as a child. And ungroup deleted
+      the group while it still listed its children, so `del-obj` took them
+      too: ungrouping deleted the shapes. All five now use `mov-objects` /
+      `reorder-children`. Those were written off earlier as silent no-ops;
+      the cause is that Penpot types their shape-id lists as `any`, so over
+      JSON the ids stay strings and match nothing. Sent as transit+json
+      with real UUIDs (`updateFileTransit` in `rpc-client.ts`) they work.
+      Moving instead of re-adding also stops grouping from resetting a
+      text's grow mode.)
+- [x] Faults found by running the integration suite against a live
+      instance, which the false stale-write error had been masking (65 of
+      78 tests failed on it). (Done — `opacity`/`hidden`/`blocked`/
+      `blendMode` were accepted by `penpot_add_shapes` and never passed to
+      the builders; `penpot_upload_media` sent Node's whole Buffer pool
+      instead of the file for anything small (`content.buffer`); page
+      rename used a change type Penpot does not have. `PenpotRpcError` now
+      carries Penpot's own `code`/`hint`/`explain` in its message, which is
+      how the last two were found. Three tests were wrong rather than the
+      code: a corrupt PNG fixture, `ranges[].characters` for `text`, and a
+      one-variant variant group. `penpot_list_projects`/`penpot_list_files`
+      now leave out entries in Penpot's trash, which Penpot keeps listing
+      for a week with a `deletedAt` — every scratch project the suite makes
+      and deletes was showing up as a project.)
+- [x] Tokens and text layout stay honest on edit. (Done — a shape re-sent
+      after an edit kept its `applied-tokens` binding for the edited
+      attribute, and a text kept `position-data`, Penpot's cache of laid-out
+      glyph runs with their text and fills. Now the binding for each
+      attribute a patch sets is removed, as Penpot's own
+      `generate-unapply-tokens` does, with the key sets from
+      `shape-attr->token-attrs`; a moved or cloned text has its
+      `position-data` shifted, as Penpot's `move` does; a recoloured text
+      has the fills of its `position-data` runs changed with it; and an edit
+      to a text's characters, font or box drops it, since it would describe
+      the old text.)
+- [x] `penpot_replace_colors` / `penpot_list_colors` / `penpot_move_shapes` /
+      `penpot_list_text_styles` — bulk recolouring was out of reach of tool
+      calls (a screen is about a thousand shapes, each needing its own
+      patch), a container could not be moved with its contents, and a text
+      style could only be linked by copying every value off an existing
+      text. (Done — see "What this does". Text styles are read from
+      `data.typographies` of the file or of the library named by
+      `typographyRefFile`; `penpot_add_shapes` and `penpot_batch` fill a
+      text in from the style it names, and an unknown style id is an error
+      rather than a dangling link.)
+- [x] Prototypes — links between boards and named starting points, so a
+      set of screens can be played in Penpot's viewer. (Done — see
+      "What this does". `interactions` is an ordinary shape attribute and
+      travels inside the same `add-obj` the other edits use; leaving the
+      key out of a re-added shape clears it. Flows are page data with a
+      change of their own, `set-flow` `{ page-id, id, params }`, where
+      `params` is `{ id, name, starting-frame }` or `null` to delete; the
+      page then carries `flows`, a map by id, and loses the key with its
+      last flow. All of it works as JSON. Checked in Penpot's source and
+      live: `delay` is not in the interaction schema but is kept; a
+      `slide` animation must carry `way`, `direction` and `offset-effect`
+      and a `push` must carry `direction`, so they are filled in with
+      Penpot's defaults; the editor writes `position-relative-to` and
+      `preserve-scroll` on every link whatever its action, which is why a
+      field that does not apply is dropped rather than refused. The viewer
+      builds its screens from every board on the page without
+      `hide-in-viewer`, nested ones included, and goes to a destination by
+      its index among them, falling back to the first — hence the
+      top-level-board rule and the hiding of nested boards. Deviations
+      from the plan: destination ids are remapped on clone rather than
+      dropped, with the leftovers reported; deleting a board cleans up
+      flows and links as the editor does, which the plan did not ask for.)
+- [x] Copying shapes to another page — `penpot_clone_shapes` takes
+      `targetPageId`. (Done — see "What this does". No new change type:
+      the same `add-obj` changes, sent with the target page's id, in the
+      one `update-file` call. What differs from a clone on the same page
+      follows Penpot's own paste, read from its source
+      (`generate-duplicate-changes`, `remap-interactions`): the copies
+      have no parent of their own on the other page, so they go to its top
+      level unless one is named; an interaction whose destination is not
+      among the copies is removed, since the board it led to is not on
+      that page. Penpot's paste turns a copied main into a new component;
+      here it becomes a copy of the same component, see the next entry. Also new, on any
+      page: a board cloned into another shape through `parentId` is hidden
+      from the viewer, as when the editor moves one there, and a
+      `parentId` that is not on the page is refused instead of being sent
+      to Penpot. Checked live: the copies as Penpot stores them, and a
+      board copied to another page renders byte for byte like its source.)
+- [x] Component copies as Penpot makes them — a clone of a component's
+      main was a second shape tagged as that main, and a copy placed with
+      `penpot_add_component_instance` was not a component root. (Done —
+      both builders now follow Penpot's `make-component-instance` and the
+      component rules of its duplicate (`generate-duplicate-shape-change`),
+      read from its source and checked against the 613 copies in a real
+      file that this server could not have written, where every one
+      agrees. Every node of a copy
+      carries `shape-ref` to the node of the main it was made from and
+      none carries `main-instance`, `touched`, `variant-id` or
+      `variant-name`; the root carries `component-id`, `component-file`
+      and `component-root: true`; no other node carries `component-root`
+      at all — the old `false` on children is not "absent" to Penpot,
+      whose test for a nested copy is `nil?`. A component nested in the
+      main keeps its own `component-id`/`component-file` in the copy,
+      which the old code stripped, and is linked to its place in the
+      main. A copy that lands inside another component, by Penpot's
+      `in-any-component?` test on its new parent, is a nested copy and
+      gets no `component-root`; a nested copy cloned out onto the page
+      gets it. Why a second main matters: Penpot's delete collects the
+      `component-id` of every deleted shape tagged `main-instance` and
+      deletes those components. Deviations: Penpot duplicates a main into
+      a new component, which was not built — the clone is a copy of the
+      same component, and a board of variants, which takes mains only,
+      refuses clones. The rest of that duplicate, added after: a node of
+      a nested copy is linked to its place in the outer component's main,
+      so a nested copy cloned out of its copy is relinked with Penpot's
+      `advance-shape-ref`, one step along the chain of mains per copy it
+      leaves (`get-nesting-level-delta`); run over the 168 nested copies
+      of that real file, at depths 0 to 2, it lands every one on its own
+      component's main and every direct child under that main's root. A
+      node that is part of a copy without being a component, cloned on
+      its own, is detached (`detach-shape`), while a component nested
+      under it stays a copy and becomes a component root; a nested copy
+      that leaves the copy it was swapped into drops its `swap-slot-…`
+      entry from `touched`. A grid board's `layout-grid-cells` name the
+      shapes in each cell by id, so a clone's cells are remapped to the
+      clones (`remap-grid-cells`), for `penpot_add_component_instance` as
+      well; Penpot takes the cells back through `add-obj` in the
+      camelCase `get-file` returns them in.)
+- [x] A copy or a move keeps the shape whole — a cloned and then moved
+      screen exported with every icon and stripe gone and white boxes where
+      unfilled frames had been. (Done — four faults, each in where a
+      shape's geometry lives. (1) A path's or bool's `content` is in page
+      coordinates, and `get-file` returns it as an SVG path string; clone
+      left it at the source's coordinates and a move ran the string through
+      the path builder, which wants an array, leaving a 1×1 shape at the
+      origin. Both now translate it, as Penpot's own `move` does
+      (`translateShape`/`translatePathContent` in `shape-builders.ts`).
+      (2) A move re-sent every shape through `penpot_update_shapes`' rebuild,
+      and the frame builder's default fill is white, so `fills: []` came
+      back white. A move now sends each shape back as it was, moved, and an
+      update leaves fills, strokes and shadows it wasn't asked to change
+      exactly as they are. (3) A shape's `transform` is its rotation only —
+      Penpot applies it about the shape's centre itself. The builders wrote
+      a pivot-relative matrix and clone added (dx, dy) to it, so a rotated
+      shape rendered displaced by exactly that matrix's translation and an
+      offset clone rendered off its own board. (4) `selrect` is the shape's
+      box before rotation; only `points` are rotated. The builders wrote the
+      rotated bounding box there, and Penpot re-derives width/height from
+      `selrect` whenever it transforms a shape, as its exporter does: a
+      120×60 rect came out 134×112. None of this showed in the data the
+      integration suite read back; all of it showed in the first exported
+      image. `test/integration/export.test.ts` now exports a board, its
+      clone and the moved clone and requires the three images to be
+      identical. Alignment and group bounds read a shape's visible box from
+      its `points` now that `selrect` no longer carries the rotation.)
+- [x] Five things an agent had been working around. (Done — (1) `textAlign`
+      was "ignored": at the top level of a simple text or of a patch it was
+      not in the schema and was dropped unread, and where it was written, a
+      new text defaults to "auto-width", whose box hugs the text and leaves
+      nothing to align in. It is now accepted in both places, and a text
+      aligned other than left defaults to "auto-height". Looking at that in
+      an export showed a third fault: rich text given without a font was
+      not drawn at all. Runs now carry their paragraph's style, and a font
+      and fill are always written. (2) A `{ "token" }` colour is linked to
+      Penpot's token of that name when the file has it with that colour —
+      on add, update and `penpot_replace_colors` — instead of always being
+      written plain; see "Known limitations" for when it cannot be.
+      (3) A shape added under a board without `frameId` got the page root
+      as its frame, which puts it in two places at once. `frameId` now
+      follows from `parentId` everywhere a tool takes one. (4) A text that
+      grows with its content is measured and resized when
+      `penpot_update_shapes`, `penpot_batch` or `penpot_replace_text`
+      changes its words or font, unless the patch gives a height. (5) Two
+      tool calls for the same file started together both read the same
+      revision, and the second reported the first as another session's
+      write. The server now runs calls for one file one after another
+      (`file-lock.ts`).)
 - [x] Component-instance drift/override visibility — Penpot's composition
       model is tokens → elements → components (with variants) → screens
       built from component instances, and today the tools that read shape

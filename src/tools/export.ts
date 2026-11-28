@@ -81,6 +81,22 @@ export const exportBatchInput = exportBatchBaseSchema
     { message: 'Each shape in the shapes array must have a pageId, or supply a top-level pageId as default.' },
   )
 
+/**
+ * The error text a failed export hands back to the caller. Penpot's SVG exporter reads each text
+ * as an SVG `<text>` built from the glyph layout the editor stores on the shape (`position-data`);
+ * a text made or re-worded through this server has none yet, and the exporter then waits 30
+ * seconds for an element current Penpot no longer renders and fails with only a timeout to show.
+ */
+function describeExportError(err: unknown): string {
+  if (!(err instanceof PenpotExporterError)) return err instanceof Error ? err.message : 'Unknown error'
+  const body = typeof err.body === 'string' ? err.body : JSON.stringify(err.body)
+  const hint = /screenshot-text-\S+ foreignObject/.test(body)
+    ? ' — SVG export failed on a text that Penpot\'s editor has not laid out (one created or re-worded through this ' +
+      'server and not yet opened in Penpot). PNG and PDF export of the same shape are not affected.'
+    : ''
+  return `${err.message}: ${body}${hint}`
+}
+
 export function registerExportTool(server: McpServer, exporter: PenpotExporterClient): void {
   server.registerTool(
     'penpot_export_shape',
@@ -107,12 +123,7 @@ export function registerExportTool(server: McpServer, exporter: PenpotExporterCl
           ],
         }
       } catch (err) {
-        const message =
-          err instanceof PenpotExporterError
-            ? `${err.message}: ${typeof err.body === 'string' ? err.body : JSON.stringify(err.body)}`
-            : err instanceof Error
-              ? err.message
-              : 'Unknown error'
+        const message = describeExportError(err)
         return {
           content: [{ type: 'text' as const, text: message }],
           isError: true,
@@ -165,12 +176,7 @@ export function registerExportTool(server: McpServer, exporter: PenpotExporterCl
           })),
         }
       } catch (err) {
-        const message =
-          err instanceof PenpotExporterError
-            ? `${err.message}: ${typeof err.body === 'string' ? err.body : JSON.stringify(err.body)}`
-            : err instanceof Error
-              ? err.message
-              : 'Unknown error'
+        const message = describeExportError(err)
         return {
           content: [{ type: 'text' as const, text: message }],
           isError: true,

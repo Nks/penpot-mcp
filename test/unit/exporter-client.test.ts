@@ -132,6 +132,56 @@ describe('PenpotExporterClient.exportShapesBatch', () => {
     }
   }
 
+  /**
+   * Answers by URL rather than in call order: the batch exports a few shapes at a time, so the
+   * order of its requests is not fixed. Each export request gets back one resource named after
+   * the spec's `name`; its asset is as many bytes as the number in that name.
+   */
+  function routeFetch(): void {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes('login-with-password')) return mockLoginResponse()
+      if (url.includes('get-profile')) return mockResponse(200, JSON.stringify({ id: 'profile-id-1' }))
+      if (url.endsWith('/api/export')) {
+        const name = String(init!.body).match(/"~:name","([^"]+)"/)![1]!
+        return mockResponse(200, makeExportResponse([{ uri: `${BASE}/assets/${name}`, mtype: 'image/png', filename: `${name}.png` }]))
+      }
+      return mockBinaryResponse(fakeBytes(Number(url.split('-').at(-1))))
+    })
+  }
+  const exportBodies = () =>
+    (fetchMock.mock.calls as [string, RequestInit][]).filter(([url]) => url.endsWith('/api/export')).map(([, init]) => String(init.body))
+
+  it('asks for each shape in its own request and returns the results in the order of the specs', async () => {
+    // Asked for several exports in one request, Penpot answers with a single zip of them.
+    routeFetch()
+    const results = await makeClient().exportShapesBatch(FILE_ID, [1, 2, 3, 4, 5, 6].map((n) => makeSpec(n)))
+
+    expect(results.map((r) => r.filename)).toEqual(['shape-1.png', 'shape-2.png', 'shape-3.png', 'shape-4.png', 'shape-5.png', 'shape-6.png'])
+    expect(results.map((r) => r.data.length)).toEqual([1, 2, 3, 4, 5, 6])
+    const bodies = exportBodies()
+    expect(bodies).toHaveLength(6)
+    for (const body of bodies) expect(body.match(/~:object-id/g)).toHaveLength(1)
+  })
+
+  it('logs in once for the whole batch', async () => {
+    routeFetch()
+    await makePasswordClient().exportShapesBatch(FILE_ID, [1, 2, 3, 4, 5].map((n) => makeSpec(n)))
+    const logins = (fetchMock.mock.calls as [string][]).filter(([url]) => url.includes('login-with-password'))
+    expect(logins).toHaveLength(1)
+  })
+
+  it('sends each shape with its own page, format and scale', async () => {
+    routeFetch()
+    const other = { ...makeSpec(2, 'pdf'), pageId: 'page-other', scale: 0.5 }
+    await makeClient().exportShapesBatch(FILE_ID, [makeSpec(1), other])
+    const [first, second] = exportBodies().sort()
+    expect(first).toContain(`~u${PAGE_ID}`)
+    expect(first).toContain('"~:type","~:png"')
+    expect(second).toContain('~upage-other')
+    expect(second).toContain('"~:type","~:pdf"')
+    expect(second).toContain('"~:scale",0.5')
+  })
+
   it('returns an empty array when specs is empty', async () => {
     const client = makeClient()
     const results = await client.exportShapesBatch(FILE_ID, [])
@@ -161,45 +211,6 @@ describe('PenpotExporterClient.exportShapesBatch', () => {
     expect(results[0]!.data).toBeInstanceOf(Buffer)
   })
 
-  it('returns results in the same order as the input specs', async () => {
-    const client = makeClient()
-    const uris = [
-      'https://penpot.example.com/assets/a.png',
-      'https://penpot.example.com/assets/b.png',
-      'https://penpot.example.com/assets/c.png',
-    ]
-
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(200, JSON.stringify({ id: 'profile-id-1' })),
-    )
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(
-        200,
-        makeExportResponse([
-          { uri: uris[0]!, mtype: 'image/png', filename: 'shape-1.png' },
-          { uri: uris[1]!, mtype: 'image/png', filename: 'shape-2.png' },
-          { uri: uris[2]!, mtype: 'image/png', filename: 'shape-3.png' },
-        ]),
-      ),
-    )
-    // Asset downloads (one per shape)
-    for (let i = 0; i < 3; i++) {
-      fetchMock.mockResolvedValueOnce(mockBinaryResponse(fakeBytes(i + 1)))
-    }
-
-    const specs = [makeSpec(1), makeSpec(2), makeSpec(3)]
-    const results = await client.exportShapesBatch(FILE_ID, specs)
-
-    expect(results).toHaveLength(3)
-    expect(results[0]!.filename).toBe('shape-1.png')
-    expect(results[1]!.filename).toBe('shape-2.png')
-    expect(results[2]!.filename).toBe('shape-3.png')
-    // Buffer sizes match fakeBytes(n) which creates an n-byte buffer
-    expect(results[0]!.data.length).toBe(1)
-    expect(results[1]!.data.length).toBe(2)
-    expect(results[2]!.data.length).toBe(3)
-  })
-
   it('accepts pdf format and passes it through to the Penpot API', async () => {
     const client = makeClient()
     const uri = 'https://penpot.example.com/assets/out.pdf'
@@ -220,25 +231,6 @@ describe('PenpotExporterClient.exportShapesBatch', () => {
     // Verify the export API call included the pdf type
     const exportCall = fetchMock.mock.calls[1] as [string, RequestInit]
     expect(exportCall[1].body).toContain('~:pdf')
-  })
-
-  it('throws PenpotExporterError when URI count does not match spec count', async () => {
-    const client = makeClient()
-
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(200, JSON.stringify({ id: 'profile-id-1' })),
-    )
-    // Response has 1 URI but we sent 2 specs
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(
-        200,
-        makeExportResponse([{ uri: 'https://example.com/a.png', mtype: 'image/png', filename: 'a.png' }]),
-      ),
-    )
-
-    await expect(
-      client.exportShapesBatch(FILE_ID, [makeSpec(1), makeSpec(2)]),
-    ).rejects.toBeInstanceOf(PenpotExporterError)
   })
 
   it('throws PenpotExporterError on non-2xx export response', async () => {
@@ -291,82 +283,4 @@ describe('PenpotExporterClient.exportShapesBatch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5)
   })
 
-  it('sends all specs in a single POST to /api/export', async () => {
-    const client = makeClient()
-    const specs = [makeSpec(1), makeSpec(2)]
-    const uris = [
-      'https://penpot.example.com/assets/a.png',
-      'https://penpot.example.com/assets/b.png',
-    ]
-
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(200, JSON.stringify({ id: 'profile-id-1' })),
-    )
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(
-        200,
-        makeExportResponse([
-          { uri: uris[0]!, mtype: 'image/png', filename: 'a.png' },
-          { uri: uris[1]!, mtype: 'image/png', filename: 'b.png' },
-        ]),
-      ),
-    )
-    fetchMock.mockResolvedValueOnce(mockBinaryResponse(fakeBytes(1)))
-    fetchMock.mockResolvedValueOnce(mockBinaryResponse(fakeBytes(2)))
-
-    await client.exportShapesBatch(FILE_ID, specs)
-
-    // Only 1 POST to /api/export (not 2 separate ones)
-    const exportCalls = (fetchMock.mock.calls as [string, RequestInit][]).filter(([url]) =>
-      url.endsWith('/api/export'),
-    )
-    expect(exportCalls).toHaveLength(1)
-  })
-
-  it('passes each spec\'s pageId individually so shapes from different pages can be batched', async () => {
-    const client = makeClient()
-    const PAGE_ID_2 = 'dddddddd-0000-0000-0000-000000000000'
-    const specs: BatchExportSpec[] = [
-      { shapeId: makeShapeId(1), pageId: PAGE_ID, format: 'png', scale: 1, name: 'shape-1' },
-      { shapeId: makeShapeId(2), pageId: PAGE_ID_2, format: 'svg', scale: 2, name: 'shape-2' },
-    ]
-    const uris = [
-      'https://penpot.example.com/assets/shape-1.png',
-      'https://penpot.example.com/assets/shape-2.svg',
-    ]
-
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(200, JSON.stringify({ id: 'profile-id-1' })),
-    )
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(
-        200,
-        makeExportResponse([
-          { uri: uris[0]!, mtype: 'image/png', filename: 'shape-1.png' },
-          { uri: uris[1]!, mtype: 'image/svg+xml', filename: 'shape-2.svg' },
-        ]),
-      ),
-    )
-    fetchMock.mockResolvedValueOnce(mockBinaryResponse(fakeBytes(1)))
-    fetchMock.mockResolvedValueOnce(mockBinaryResponse(fakeBytes(2)))
-
-    const results = await client.exportShapesBatch(FILE_ID, specs)
-    expect(results).toHaveLength(2)
-    expect(results[0]!.mimeType).toBe('image/png')
-    expect(results[1]!.mimeType).toBe('image/svg+xml')
-
-    // Both page IDs must appear in the single export request body
-    const exportCall = (fetchMock.mock.calls as [string, RequestInit][]).find(([url]) =>
-      url.endsWith('/api/export'),
-    )
-    const body = exportCall![1].body as string
-    expect(body).toContain(PAGE_ID)
-    expect(body).toContain(PAGE_ID_2)
-
-    // Only 1 POST to /api/export regardless of different pages
-    const exportCalls = (fetchMock.mock.calls as [string, RequestInit][]).filter(([url]) =>
-      url.endsWith('/api/export'),
-    )
-    expect(exportCalls).toHaveLength(1)
-  })
 })

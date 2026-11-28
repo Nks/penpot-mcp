@@ -3,6 +3,11 @@
 A portable MCP server for headless Penpot project/file/content management,
 using Penpot's RPC API directly. No browser, no Penpot plugin session.
 
+> Continues [`@ai-dala/penpot-headless`](https://github.com/tvolodi/penpot-mcp)
+> by Volodymyr Tytenko from its version 0.3.0, under a new name. Where this
+> README says "versions up to 0.3.0", it means that package. See
+> [Relation to the original package](#relation-to-the-original-package).
+
 This package has **zero project-specific knowledge** — no hardcoded colors,
 fonts, or Penpot instance URL. Every consuming project supplies its own
 config and token file, so it can be installed from npm or copied as-is into
@@ -346,7 +351,7 @@ every other tool works exactly as before.
      "mcpServers": {
        "penpot-headless": {
          "command": "npx",
-         "args": ["-y", "@ai-dala/penpot-headless"],
+         "args": ["-y", "@nakukryskin/penpot-headless-mcp"],
          "env": {
            "PENPOT_BASE_URL": "https://your-penpot-instance.example.com",
            "PENPOT_ACCESS_TOKEN": "your-token-here",
@@ -365,7 +370,7 @@ every other tool works exactly as before.
      "mcpServers": {
        "penpot-headless": {
          "command": "npx",
-         "args": ["-y", "@ai-dala/penpot-headless"],
+         "args": ["-y", "@nakukryskin/penpot-headless-mcp"],
          "env": {
            "PENPOT_BASE_URL": "https://your-penpot-instance.example.com",
            "PENPOT_ACCESS_TOKEN": "your-token-here",
@@ -384,7 +389,7 @@ every other tool works exactly as before.
      "mcpServers": {
        "penpot-headless": {
          "command": "npx",
-         "args": ["-y", "@ai-dala/penpot-headless"],
+         "args": ["-y", "@nakukryskin/penpot-headless-mcp"],
          "env": {
            "PENPOT_BASE_URL": "https://your-penpot-instance.example.com",
            "PENPOT_ACCESS_TOKEN": "your-token-here",
@@ -504,7 +509,7 @@ was only caught by live testing, not by the schema validating successfully.
 
 ## Copying to another project
 
-This package is published to npm as `@ai-dala/penpot-headless`, so most
+This package is published to npm as `@nakukryskin/penpot-headless-mcp`, so most
 consuming projects can just reference it via `npx` (see above) without a
 local copy.
 
@@ -515,6 +520,25 @@ If you'd rather vendor it, this directory has its own
 dependencies. Copy the whole `penpot-headless/` directory into the new
 project, run `npm install`, write a token file for that project, and
 register the server with a `PENPOT_TOKENS_PATH` pointing at it.
+
+## Relation to the original package
+
+This repository is a fork of
+[tvolodi/penpot-mcp](https://github.com/tvolodi/penpot-mcp), which is
+published as `@ai-dala/penpot-headless`. Both are under the MIT license
+(see `LICENSE`).
+
+The fork is kept ready to go back into the original. The two differ only in
+the package's name, version, author and links. Those changes are in commits
+of their own, with the subject prefix `chore(fork):`. Every other commit
+applies to the original as it is:
+
+```sh
+git remote add upstream https://github.com/tvolodi/penpot-mcp.git   # once
+git fetch upstream
+git switch -c backport upstream/main
+git cherry-pick <commits without the chore(fork) prefix>
+```
 
 ## Known limitations
 

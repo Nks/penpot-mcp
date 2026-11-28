@@ -45,6 +45,15 @@ project before.
 
 ## Notes specific to this repo
 
+- This repo is a fork of `tvolodi/penpot-mcp` (git remote `upstream`) and
+  must stay ready to be sent back to it. The package's name, version, author
+  and links in `package.json`/`package-lock.json`, the second copyright line
+  in `LICENSE`, the README's install lines and its "Relation to the original
+  package" section, and this note belong to the fork. Change them only in a
+  commit of their own with the subject prefix `chore(fork):`, never in the
+  same commit as a feature or a fix. Don't write the package name or version
+  into `src/` or `test/`.
+
 - No network/Penpot account should ever be required for `npm test` to pass.
   If a test needs either, it belongs in the integration suite, not unit.
 - Prefer verifying live against Penpot before trusting that a schema change

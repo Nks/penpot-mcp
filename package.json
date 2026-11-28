@@ -1,6 +1,6 @@
 {
-  "name": "@ai-dala/penpot-headless",
-  "version": "0.3.0",
+  "name": "@nakukryskin/penpot-headless-mcp",
+  "version": "0.4.0",
   "description": "Portable MCP server for headless Penpot project/file/content management via Penpot's RPC API. No browser, no Penpot plugin session required. Copy this directory to any project to reuse.",
   "type": "module",
   "main": "dist/server.js",
@@ -27,15 +27,18 @@
     "mcp",
     "headless"
   ],
-  "author": "Volodymyr Tytenko",
+  "author": "Vlad Z.",
+  "contributors": [
+    "Volodymyr Tytenko (https://github.com/tvolodi)"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tvolodi/penpot-mcp.git"
+    "url": "git+https://github.com/Nks/penpot-mcp.git"
   },
-  "homepage": "https://github.com/tvolodi/penpot-mcp#readme",
+  "homepage": "https://github.com/Nks/penpot-mcp#readme",
   "bugs": {
-    "url": "https://github.com/tvolodi/penpot-mcp/issues"
+    "url": "https://github.com/Nks/penpot-mcp/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

@@ -33,30 +33,24 @@ project before.
    typecheck` should also pass. Don't report a feature complete with known
    failing tests or type errors.
 5. **Record what shipped.** This project tracks features as a checklist in
-   the README's "Possible future additions" section: mark the item `[x]`
-   and add a `(Done — ...)` note summarizing what was built, any wire-format
-   gotchas hit along the way (see existing entries for the level of detail —
-   e.g. `penpot_reorder_shapes`, `penpot_checkpoint`), and any deliberate
+   `docs/implementation-notes.md`: add an `[x]` item with a `(Done — ...)`
+   note summarizing what was built, any wire-format gotchas hit along the
+   way (see existing entries for the level of detail — e.g.
+   `penpot_reorder_shapes`, `penpot_checkpoint`), and any deliberate
    deviation from the original plan. If the change reveals a real constraint
-   rather than a gap to fix later, add it to "Known limitations" instead.
-   If it's a new tool, also add it to the relevant reference section
-   earlier in the README (tool list, schema tables, etc.) so the README
-   stays the single source of truth for what the server can do.
+   rather than a gap to fix later, add it to the README's "Known
+   limitations" instead, under the heading it belongs to. If it's a new tool
+   or field, also add it to the README's "Tools" tables and to the section
+   on its subject, so the README stays the single source of truth for what
+   the server can do. Keep the README readable: short bullets and tables for
+   the user, the long account of how it works in the notes.
 
 ## Notes specific to this repo
-
-- This repo is a fork of `tvolodi/penpot-mcp` (git remote `upstream`) and
-  must stay ready to be sent back to it. The package's name, version, author
-  and links in `package.json`/`package-lock.json`, the second copyright line
-  in `LICENSE`, the README's install lines and its "Relation to the original
-  package" section, and this note belong to the fork. Change them only in a
-  commit of their own with the subject prefix `chore(fork):`, never in the
-  same commit as a feature or a fix. Don't write the package name or version
-  into `src/` or `test/`.
 
 - No network/Penpot account should ever be required for `npm test` to pass.
   If a test needs either, it belongs in the integration suite, not unit.
 - Prefer verifying live against Penpot before trusting that a schema change
   is correct — this codebase has hit more than one case where a malli
   validation error or silent misrender only showed up under live testing
-  (documented in README.md's "Known limitations" / changelog entries).
+  (documented in README.md's "Known limitations" and in
+  `docs/implementation-notes.md`).
